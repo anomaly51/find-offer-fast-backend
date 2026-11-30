@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     redis_url: str = ""
     redis_prefix: str = "fof:v1"
     cache_seconds: int = 15
+    trusted_proxy_cidrs: list[str] = ["10.42.0.0/16"]
     version: str = "0.6.0"
     app_env: Literal["development", "test", "production"] = "development"
     demo_mode: bool = False

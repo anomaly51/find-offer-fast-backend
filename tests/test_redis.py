@@ -3,8 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from redis import ConnectionError
+from starlette.requests import Request
 
 from app.auth import digest
+from app.main import auth_address
 
 
 def redis_cache(system):
@@ -12,6 +14,18 @@ def redis_cache(system):
     if not cache.client:
         pytest.skip("Set FOF_TEST_REDIS_URL to run real Redis integration tests")
     return cache
+
+
+@pytest.mark.parametrize("peer,forwarded,expected", [
+    ("10.42.3.10", "198.51.100.5", "198.51.100.5"),
+    ("198.51.100.7", "198.51.100.5", "198.51.100.7"),
+    ("10.42.3.10", "invalid", "10.42.3.10"),
+    ("10.42.3.10", "", "10.42.3.10"),
+])
+def test_auth_rate_limit_trusts_only_cluster_proxy(peer, forwarded, expected):
+    request = Request({"type": "http", "client": (peer, 1234),
+                       "headers": [(b"cf-connecting-ip", forwarded.encode())]})
+    assert auth_address(request, ["10.42.0.0/16"]) == expected
 
 
 def test_nonce_is_consumed_once_across_concurrent_requests(system):

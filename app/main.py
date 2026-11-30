@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import ipaddress
 import logging
 import time
 import warnings
@@ -49,6 +50,19 @@ logger = logging.getLogger(__name__)
 Image.MAX_IMAGE_PIXELS = 20_000_000
 
 
+def auth_address(request, networks):
+    peer = request.client.host if request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(peer)
+        if any(address in ipaddress.ip_network(network) for network in networks):
+            forwarded = request.headers.get("cf-connecting-ip")
+            if forwarded:
+                return str(ipaddress.ip_address(forwarded))
+    except ValueError:
+        pass
+    return peer
+
+
 def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     settings = settings or Settings()
     engine = engine or make_engine(settings.database_url)
@@ -94,7 +108,8 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         if not length.isdigit() or int(length) > 11 * 1024 * 1024:
             return JSONResponse({"detail": "Файл слишком большой"}, status_code=413)
         if request.url.path.startswith("/auth/"):
-            key = request.client.host if request.client else "unknown"
+            # Cloudflare overwrites this header. Trust it only on the private cluster path.
+            key = auth_address(request, settings.trusted_proxy_cidrs)
             if cache.client:
                 try:
                     allowed = await run_in_threadpool(cache.allow_auth, key)
@@ -115,7 +130,8 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
             if not allowed:
                 return JSONResponse({"detail": "Повторите через минуту"}, status_code=429)
         response = await call_next(request)
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and response.status_code < 400:
+        if (request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and response.status_code < 400 and not request.url.path.startswith("/auth/")):
             await run_in_threadpool(cache.invalidate)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
