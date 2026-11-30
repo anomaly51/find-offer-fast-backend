@@ -1387,7 +1387,6 @@ dependencies = [
     { name = "alembic" },
     { name = "cachecontrol" },
     { name = "fastapi" },
-    { name = "firebase-admin" },
     { name = "google-auth" },
     { name = "pillow" },
     { name = "psycopg", extra = ["binary"] },
@@ -1397,6 +1396,11 @@ dependencies = [
     { name = "requests" },
     { name = "sqlalchemy" },
     { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+push = [
+    { name = "firebase-admin" },
 ]
 
 [package.dev-dependencies]
@@ -1411,7 +1415,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "cachecontrol", specifier = ">=0.14,<1" },
     { name = "fastapi", specifier = ">=0.115,<1" },
-    { name = "firebase-admin", specifier = ">=6.8,<8" },
+    { name = "firebase-admin", marker = "extra == 'push'", specifier = ">=6.8,<8" },
     { name = "google-auth", specifier = ">=2.38,<3" },
     { name = "pillow", specifier = ">=11.1,<13" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
@@ -1422,6 +1426,7 @@ requires-dist = [
     { name = "sqlalchemy", specifier = ">=2.0,<2.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34,<1" },
 ]
+provides-extras = ["push"]
 
 [package.metadata.requires-dev]
 dev = [
