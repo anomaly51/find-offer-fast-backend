@@ -19,7 +19,7 @@ def test_nonce_is_consumed_once_across_concurrent_requests(system):
     c = system["client"]
     nonce = c.post("/auth/challenge").json()["nonce"]
     assert 0 < cache.client.ttl(cache.key("nonce:" + digest(nonce))) <= 300
-    claims = {"email": "catprogrammer@gmail.com", "sub": "owner",
+    claims = {"email": "catprogrammer.vlad@gmail.com", "sub": "owner",
               "email_verified": True, "nonce": nonce}
     body = {"id_token": json.dumps(claims), "nonce": nonce}
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -32,7 +32,7 @@ def test_expired_nonce_cannot_log_in(system):
     c = system["client"]
     nonce = c.post("/auth/challenge").json()["nonce"]
     cache.client.delete(cache.key("nonce:" + digest(nonce)))
-    claims = {"email": "catprogrammer@gmail.com", "sub": "owner",
+    claims = {"email": "catprogrammer.vlad@gmail.com", "sub": "owner",
               "email_verified": True, "nonce": nonce}
     assert c.post("/auth/google", json={"id_token": json.dumps(claims), "nonce": nonce}).status_code == 401
 

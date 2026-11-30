@@ -59,7 +59,7 @@ def system(tmp_path, monkeypatch):
 @pytest.fixture
 def scenario(system):
     client, login = system["client"], system["login"]
-    admin = login("catprogrammer@gmail.com")
+    admin = login("catprogrammer.vlad@gmail.com")
     student = login("student@gmail.com")
     peer = login("peer@gmail.com")
     plan = client.post("/plans", json={"title": "Backend за год", "direction": "Backend",

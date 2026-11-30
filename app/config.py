@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="FOF_", env_file=".env", extra="ignore")
     database_url: str = "postgresql+psycopg://studycircle:local-development-only@localhost:54329/studycircle"
-    admin_email: str = "catprogrammer@gmail.com"
+    admin_email: str = "catprogrammer.vlad@gmail.com"
     google_client_id: str = ""
     redis_url: str = ""
     redis_prefix: str = "fof:v1"

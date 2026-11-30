@@ -18,7 +18,7 @@ from app.models import AuditEvent, Decision, Notification, Report, User, now
 
 def test_google_bootstrap_and_pending_access(system):
     client, login = system["client"], system["login"]
-    admin = login("catprogrammer@gmail.com", sub="stable-google-sub")
+    admin = login("catprogrammer.vlad@gmail.com", sub="stable-google-sub")
     assert admin["user"]["role"] == "admin"
     pending = login("new@gmail.com", activate=False)
     assert pending["user"]["status"] == "pending"
@@ -33,7 +33,7 @@ def test_google_bootstrap_and_pending_access(system):
 def test_unverified_email_nonce_replay_and_foreign_subject(system):
     client = system["client"]
     nonce = client.post("/auth/challenge").json()["nonce"]
-    claims = {"email": "catprogrammer@gmail.com", "sub": "owner", "nonce": nonce, "email_verified": False}
+    claims = {"email": "catprogrammer.vlad@gmail.com", "sub": "owner", "nonce": nonce, "email_verified": False}
     body = {"id_token": json.dumps(claims), "nonce": nonce}
     assert client.post("/auth/google", json=body).status_code == 401
     claims["email_verified"] = True
