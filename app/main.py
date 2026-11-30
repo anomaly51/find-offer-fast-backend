@@ -106,7 +106,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     async def request_limits(request, call_next):
         length = request.headers.get("content-length", "0")
         if not length.isdigit() or int(length) > 11 * 1024 * 1024:
-            return JSONResponse({"detail": "Файл слишком большой"}, status_code=413)
+            return JSONResponse({"detail": "The file is too large."}, status_code=413)
         if request.url.path.startswith("/auth/"):
             # Cloudflare overwrites this header. Trust it only on the private cluster path.
             key = auth_address(request, settings.trusted_proxy_cidrs)
@@ -114,7 +114,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                 try:
                     allowed = await run_in_threadpool(cache.allow_auth, key)
                 except RedisError:
-                    return JSONResponse({"detail": "Повторите чуть позже"}, status_code=503)
+                    return JSONResponse({"detail": "Please try again later."}, status_code=503)
             else:
                 stamp = time.monotonic()
                 # Local development only. Production always uses the distributed Redis limit.
@@ -128,7 +128,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                 if allowed:
                     queue.append(stamp)
             if not allowed:
-                return JSONResponse({"detail": "Повторите через минуту"}, status_code=429)
+                return JSONResponse({"detail": "Please try again in a minute."}, status_code=429)
         response = await call_next(request)
         if (request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and response.status_code < 400 and not request.url.path.startswith("/auth/")):
@@ -199,9 +199,9 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                       db: Session = Depends(get_db)):
         target = db.scalar(select(User).where(User.id == str(user_id)).with_for_update())
         if target is None or target.group_id != user.group_id:
-            raise HTTPException(404, "Участник не найден")
+            raise HTTPException(404, "Member not found.")
         if target.role == "admin":
-            raise HTTPException(409, "Нельзя отключить администратора")
+            raise HTTPException(409, "You cannot disable an administrator.")
         target.status = body.status
         audit(db, user, "membership_updated", target.id, status=body.status)
         commit(db)
@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                         db: Session = Depends(get_db)):
         target = db.scalar(select(User).where(User.id == str(user_id)).with_for_update())
         if target is None or target.group_id != user.group_id:
-            raise HTTPException(404, "Участник не найден")
+            raise HTTPException(404, "Member not found.")
         return apply_reminder(db, target, body, user)
 
     @app.get("/plans")
@@ -244,7 +244,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                     db: Session = Depends(get_db)):
         plan = get_plan(db, str(plan_id), user)
         if body.due_date and not plan.start_date <= str(body.due_date) <= plan.end_date:
-            raise HTTPException(422, "Дата задачи вне плана")
+            raise HTTPException(422, "The task due date is outside the plan.")
         task = Task(plan_id=plan.id, title=body.title, description=body.description,
                     month=body.month, due_date=str(body.due_date) if body.due_date else None)
         db.add(task)
@@ -263,7 +263,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
             User.id.in_(ids), User.group_id == user.group_id, User.status == "active"
         )))
         if ids != active:
-            raise HTTPException(422, "Можно назначить только активных участников группы")
+            raise HTTPException(422, "Only active group members can be assigned.")
         db.execute(delete(Assignment).where(Assignment.plan_id == plan.id))
         for member_id in ids:
             db.add(Assignment(plan_id=plan.id, user_id=member_id))
@@ -306,21 +306,21 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         db.scalar(select(User).where(User.id == user.id).with_for_update())
         task = db.get(Task, str(body.task_id))
         if task is None:
-            raise HTTPException(404, "Задача не найдена")
+            raise HTTPException(404, "Task not found.")
         plan = get_plan(db, task.plan_id, user)
         if db.get(Assignment, (plan.id, user.id)) is None:
-            raise HTTPException(403, "План вам не назначен")
+            raise HTTPException(403, "This plan is not assigned to you.")
         today = datetime.now(ZoneInfo(user.timezone)).date()
         if not plan.start_date <= str(body.learning_date) <= min(str(today), plan.end_date):
-            raise HTTPException(422, "Выберите учебный день в пределах плана, не позднее сегодня")
+            raise HTTPException(422, "Choose a learning date within the plan and no later than today.")
         existing = db.scalar(select(Report).where(
             Report.author_id == user.id, Report.operation_id == str(body.operation_id)
         ))
         if existing:
             if existing.task_id != str(body.task_id) or existing.learning_date != str(body.learning_date):
-                raise HTTPException(409, "Ключ публикации уже использован")
+                raise HTTPException(409, "This publication key has already been used.")
             if existing.status == "published" and existing.text != body.text:
-                raise HTTPException(409, "Опубликованный отчёт нельзя изменять")
+                raise HTTPException(409, "Published reports cannot be edited.")
             if existing.status == "draft":
                 existing.text, existing.minutes = body.text, body.minutes
                 commit(db)
@@ -337,10 +337,10 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                      user: User = Depends(active_user), db: Session = Depends(get_db)):
         report = get_report(db, str(report_id), user, lock=True)
         if report.author_id != user.id or report.status != "draft":
-            raise HTTPException(403, "Фото можно добавить только в свой черновик")
+            raise HTTPException(403, "You can only add photos to your own draft.")
         data = file.file.read(10 * 1024 * 1024 + 1)
         if len(data) > 10 * 1024 * 1024:
-            raise HTTPException(413, "Максимум 10 МБ на фото")
+            raise HTTPException(413, "Photos must be no larger than 10 MB.")
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -354,13 +354,13 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                 data = result.getvalue()
         except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError,
                 Image.DecompressionBombWarning) as exc:
-            raise HTTPException(422, "Нужно изображение JPEG, PNG или WebP до 20 Мп") from exc
+            raise HTTPException(422, "Use a JPEG, PNG or WebP image of up to 20 megapixels.") from exc
         digest = hashlib.sha256(data).hexdigest()
         duplicate = db.scalar(select(Photo).where(Photo.report_id == report.id, Photo.digest == digest))
         if duplicate:
             return {"id": duplicate.id, "url": f"/photos/{duplicate.id}"}
         if len(list(db.scalars(select(Photo.id).where(Photo.report_id == report.id)))) >= 5:
-            raise HTTPException(422, "Максимум 5 фото")
+            raise HTTPException(422, "Up to 5 photos are allowed.")
         photo = Photo(id=uid(), report_id=report.id, digest=digest, filename=f"{uid()}.jpg")
         path = settings.upload_dir / photo.filename
         path.write_bytes(data)
@@ -376,11 +376,11 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     def read_photo(photo_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
         photo = db.get(Photo, str(photo_id))
         if photo is None:
-            raise HTTPException(404, "Фото не найдено")
+            raise HTTPException(404, "Photo not found.")
         get_report(db, photo.report_id, user)
         path = settings.upload_dir / photo.filename
         if not path.is_file():
-            raise HTTPException(404, "Фото не найдено")
+            raise HTTPException(404, "Photo not found.")
         return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
     @app.post("/reports/{report_id}/publish")
@@ -389,19 +389,19 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         db.scalar(select(User).where(User.id == user.id).with_for_update())
         report = get_report(db, str(report_id), user, lock=True)
         if report.author_id != user.id:
-            raise HTTPException(403, "Можно публиковать только свой отчёт")
+            raise HTTPException(403, "You can only publish your own report.")
         if report.status == "published":
             return report_json(db, report, user)
         task = db.get(Task, report.task_id)
         plan = get_plan(db, task.plan_id, user)
         if db.get(Assignment, (plan.id, user.id)) is None:
-            raise HTTPException(403, "План больше не назначен")
+            raise HTTPException(403, "This plan is no longer assigned to you.")
         duplicate = db.scalar(select(Report.id).join(Task).join(Plan).where(
             Report.author_id == user.id, Report.learning_date == report.learning_date,
             Report.status == "published", Plan.direction == plan.direction,
         ).limit(1))
         if duplicate:
-            raise HTTPException(409, "Отчёт по направлению за этот день уже опубликован")
+            raise HTTPException(409, "A report for this learning track has already been published for this day.")
         report.status, report.published_at = "published", now()
         for target in db.scalars(select(User).where(
             User.group_id == user.group_id, User.status == "active", User.id != user.id,
@@ -418,11 +418,11 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                db: Session = Depends(get_db)):
         report = get_report(db, str(report_id), user, lock=True)
         if report.author_id == user.id:
-            raise HTTPException(403, "Нельзя оценивать свой отчёт")
+            raise HTTPException(403, "You cannot review your own report.")
         if report.status != "published" or db.get(Decision, report.id):
-            raise HTTPException(409, "Оценивание закрыто")
+            raise HTTPException(409, "Reviews are closed.")
         if db.get(ReviewTarget, (report.id, user.id)) is None:
-            raise HTTPException(403, "Вы не участвовали в группе при публикации")
+            raise HTTPException(403, "You were not a group member when this report was published.")
         entry = db.get(Review, (report.id, user.id))
         if entry is None:
             entry = Review(report_id=report.id, reviewer_id=user.id, amount_minor=body.amount_minor)
@@ -437,11 +437,11 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                db: Session = Depends(get_db)):
         report = get_report(db, str(report_id), user, lock=True)
         if report.status != "published":
-            raise HTTPException(409, "Отчёт ещё не опубликован")
+            raise HTTPException(409, "This report has not been published yet.")
         existing = db.get(Decision, report.id)
         if existing:
             if existing.amount_minor != body.amount_minor or existing.reason != body.reason:
-                raise HTTPException(409, "Выплата уже утверждена")
+                raise HTTPException(409, "The payout has already been approved.")
             return report_json(db, report, user)
         snapshot = [{"user_id": r.reviewer_id, "amount_minor": r.amount_minor, "comment": r.comment}
                     for r in db.scalars(select(Review).where(Review.report_id == report.id))]
@@ -459,9 +459,9 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         report = get_report(db, str(report_id), user, lock=True)
         decision = db.get(Decision, report.id)
         if decision is None or decision.amount_minor == 0:
-            raise HTTPException(409, "Нет суммы к переводу")
+            raise HTTPException(409, "There is no amount to transfer.")
         if body.sent_at > now() + 300:
-            raise HTTPException(422, "Дата перевода не может быть в будущем")
+            raise HTTPException(422, "The transfer date cannot be in the future.")
         if db.get(Transfer, report.id) is None:
             db.add(Transfer(report_id=report.id, amount_minor=decision.amount_minor,
                             sent_by=user.id, sent_at=body.sent_at))
@@ -476,12 +476,12 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         report = get_report(db, str(report_id), user, lock=True)
         transfer = db.get(Transfer, report.id)
         if report.author_id != user.id:
-            raise HTTPException(403, "Подтвердить может только получатель")
+            raise HTTPException(403, "Only the recipient can confirm receipt.")
         if transfer is None:
-            raise HTTPException(409, "Отправитель ещё не отметил перевод")
+            raise HTTPException(409, "The sender has not recorded the transfer yet.")
         if transfer.received_at:
             if not body.received:
-                raise HTTPException(409, "Получение уже подтверждено")
+                raise HTTPException(409, "Receipt has already been confirmed.")
             return report_json(db, report, user)
         transfer.received_at = now() if body.received else None
         transfer.disputed = not body.received

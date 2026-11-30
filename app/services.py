@@ -39,16 +39,16 @@ def get_report(db: Session, report_id: str, user: User, lock: bool = False) -> R
         query = query.with_for_update()
     report = db.scalar(query)
     if report is None or (report.status != "published" and report.author_id != user.id):
-        raise HTTPException(404, "Отчёт не найден")
+        raise HTTPException(404, "Report not found.")
     return report
 
 
 def get_plan(db: Session, plan_id: str, user: User) -> Plan:
     plan = db.get(Plan, plan_id)
     if plan is None or plan.group_id != user.group_id:
-        raise HTTPException(404, "План не найден")
+        raise HTTPException(404, "Plan not found.")
     if user.role != "admin" and db.get(Assignment, (plan_id, user.id)) is None:
-        raise HTTPException(404, "План не найден")
+        raise HTTPException(404, "Plan not found.")
     return plan
 
 

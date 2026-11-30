@@ -18,4 +18,4 @@ def commit(db: Session):
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(409, "Изменение уже выполнено. Обновите данные.") from exc
+        raise HTTPException(409, "This change has already been made. Refresh the data.") from exc
