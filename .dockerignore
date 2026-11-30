@@ -1,9 +1,8 @@
-.git
-.env
+.venv
 __pycache__
+.pytest_cache
 .ruff_cache
-tests/
-.github/
-README.md
-.pre-commit-config.yaml
-.vscode/
+.env*
+data
+tests
+.git

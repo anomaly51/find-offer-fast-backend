@@ -1,5 +1,9 @@
+.venv/
 .env
-.ruff_cache
-.vscode/
+.env.*
+!.env.example
 __pycache__/
-google_services.json
+*.pyc
+.pytest_cache/
+.ruff_cache/
+data/

@@ -1,176 +1,82 @@
+import json
 import os
-import subprocess
-import sys
 import uuid
-from pathlib import Path
+from datetime import date
 
 import pytest
-import pytest_asyncio
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app import auth
+from app.config import Settings
+from app.main import create_app
+from app.models import Base
 
 
-os.environ.setdefault("TESTING", "True")
-
-from app.api.v1.endpoints import admin, answers, auth, form_groups, forms, reminders
-from app.core.security import create_access_token, get_password_hash
-from app.models.user_model import User
-from db.database import Base, get_db
-
-
-TEST_PASSWORD = "Strongpassword123"
-
-DEFAULT_TEST_DATABASE_URL = "postgresql+asyncpg://test_user:test_password@localhost:5435/test_db"
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL)
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-_engine = create_async_engine(TEST_DATABASE_URL, future=True)
-_session_maker = async_sessionmaker(
-    bind=_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False,
-)
-
-
-async def override_get_db():
-    async with _session_maker() as session:
-        yield session
-
-
-test_app = FastAPI()
-test_app.include_router(auth.router)
-test_app.include_router(auth.users_router)
-test_app.include_router(forms.router)
-test_app.include_router(form_groups.router)
-test_app.include_router(answers.router)
-test_app.include_router(reminders.router)
-test_app.include_router(admin.router)
-test_app.dependency_overrides[get_db] = override_get_db
-
-
-def run_alembic_upgrade(database_url: str) -> None:
-    env = {**os.environ, "DATABASE_URL": database_url}
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=PROJECT_ROOT,
-        env=env,
-        check=True,
-    )
-
-
-@pytest_asyncio.fixture(scope="session", autouse=True)
-async def prepare_database():
+@pytest.fixture
+def system(tmp_path, monkeypatch):
+    url = os.environ.get("FOF_TEST_DATABASE_URL", Settings().database_url)
+    admin_engine = create_engine(url)
+    schema = "test_" + uuid.uuid4().hex
+    with admin_engine.begin() as connection:
+        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    Base.metadata.create_all(engine)
+    settings = Settings(database_url=url, app_env="test", google_client_id="test.apps.googleusercontent.com",
+                        redis_url=os.environ.get("FOF_TEST_REDIS_URL", ""),
+                        redis_prefix="fof:test:" + uuid.uuid4().hex,
+                        upload_dir=tmp_path / "photos")
+    app = create_app(settings, engine)
+    monkeypatch.setattr(auth, "verify_google", lambda token, audience: json.loads(token))
     try:
-        async with _engine.connect() as conn:
-            result = await conn.execute(text("SELECT current_database();"))
-            db_name = result.scalar()
-    except Exception as exc:
-        pytest.skip(f"Test database is not available: {exc}", allow_module_level=True)
-
-    if db_name != "test_db":
-        pytest.exit(f"Refusing to run auth tests against non-test database: {db_name}")
-
-    async with _engine.begin() as conn:
-        await conn.execute(text("DROP SCHEMA public CASCADE"))
-        await conn.execute(text("CREATE SCHEMA public"))
-        await conn.execute(text("GRANT ALL ON SCHEMA public TO public"))
-
-    run_alembic_upgrade(TEST_DATABASE_URL)
-
-    yield
-
-    async with _engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    await _engine.dispose()
-
-
-@pytest_asyncio.fixture()
-async def async_client(prepare_database):
-    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
-        yield client
+        with TestClient(app) as client:
+            def login(email, sub=None, activate=True):
+                nonce = client.post("/auth/challenge").json()["nonce"]
+                payload = {"sub": sub or email, "email": email, "email_verified": True,
+                           "nonce": nonce, "name": email.split("@")[0]}
+                response = client.post("/auth/google", json={"id_token": json.dumps(payload), "nonce": nonce})
+                assert response.status_code == 200, response.text
+                data = response.json()
+                header = {"Authorization": "Bearer " + data["access_token"]}
+                if activate and data["user"]["status"] == "pending":
+                    admin = login(settings.admin_email)
+                    client.patch("/members/" + data["user"]["id"], json={"status": "active"}, headers=admin["headers"])
+                return {**data, "headers": header}
+            yield {"client": client, "login": login, "engine": engine, "settings": settings, "app": app}
+    finally:
+        cache = app.state.cache
+        if cache.client:
+            keys = list(cache.client.scan_iter(cache.key("*")))
+            if keys:
+                cache.client.delete(*keys)
+            cache.close()
+        engine.dispose()
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin_engine.dispose()
 
 
-@pytest_asyncio.fixture()
-async def db_session(prepare_database):
-    async with _session_maker() as session:
-        yield session
-
-
-async def register_user(
-    client: AsyncClient,
-    email: str | None = None,
-    password: str = TEST_PASSWORD,
-    confirm_email: bool = True,
-) -> dict:
-    email = email or f"u_{uuid.uuid4().hex[:8]}@test.com"
-    response = await client.post("/auth/register", json={"email": email, "password": password})
-    assert response.status_code == 201, response.text
-    data = response.json()
-    if confirm_email:
-        async with _session_maker() as session:
-            await session.execute(
-                text("UPDATE users SET is_email_confirmed = true WHERE email = :email"),
-                {"email": email},
-            )
-            await session.commit()
-    return {"email": email, "password": password, "id": data["id"]}
-
-
-async def login_user(client: AsyncClient, email: str, password: str = TEST_PASSWORD) -> dict:
-    response = await client.post("/auth/login", data={"username": email, "password": password})
-    assert response.status_code == 200, response.text
-    data = response.json()
-    return {
-        "access_token": data["access_token"],
-        "refresh_token": data["refresh_token"],
-        "token_type": data["token_type"],
-        "headers": {"Authorization": f"Bearer {data['access_token']}"},
-    }
-
-
-async def reg_and_login(
-    client: AsyncClient,
-    email: str | None = None,
-    password: str = TEST_PASSWORD,
-) -> dict:
-    user = await register_user(client, email, password)
-    session = await login_user(client, user["email"], password)
-    return {**user, **session}
-
-
-async def make_user_with_role(role: str) -> dict:
-    async with _session_maker() as session:
-        email = f"{role}_{uuid.uuid4().hex[:8]}@test.com"
-        user = User(
-            email=email,
-            hashed_password=get_password_hash(TEST_PASSWORD),
-            roles=[role],
-            is_email_confirmed=True,
-        )
-        session.add(user)
-        await session.commit()
-        await session.refresh(user)
-
-    access_token = create_access_token(data={"sub": email})
-    return {
-        "email": email,
-        "password": TEST_PASSWORD,
-        "id": user.id,
-        "access_token": access_token,
-        "headers": {"Authorization": f"Bearer {access_token}"},
-    }
-
-
-async def make_admin() -> dict:
-    return await make_user_with_role("admin")
-
-
-async def make_manager() -> dict:
-    return await make_user_with_role("manager")
-
-
-async def make_customer() -> dict:
-    return await make_user_with_role("customer")
+@pytest.fixture
+def scenario(system):
+    client, login = system["client"], system["login"]
+    admin = login("catprogrammer@gmail.com")
+    student = login("student@gmail.com")
+    peer = login("peer@gmail.com")
+    plan = client.post("/plans", json={"title": "Backend за год", "direction": "Backend",
+                       "start_date": date.today().isoformat()}, headers=admin["headers"]).json()
+    task_result = client.post(f'/plans/{plan["id"]}/tasks', json={"title": "API", "month": 1}, headers=admin["headers"])
+    assert task_result.status_code == 201, task_result.text
+    task = task_result.json()["tasks"][0]
+    client.put(f'/plans/{plan["id"]}/assignments', json={"user_ids": [p["user"]["id"] for p in [admin, student, peer]]}, headers=admin["headers"])
+    def draft(author=student, content="Изучил API", operation_id=None):
+        response = client.post("/reports", json={"operation_id": operation_id or str(uuid.uuid4()),
+            "task_id": task["id"], "learning_date": date.today().isoformat(), "text": content}, headers=author["headers"])
+        assert response.status_code == 200, response.text
+        return response.json()
+    def publish(author=student):
+        report = draft(author)
+        response = client.post(f'/reports/{report["id"]}/publish', headers=author["headers"])
+        assert response.status_code == 200, response.text
+        return response.json()
+    return {**system, "admin": admin, "student": student, "peer": peer, "plan": plan,
+            "task": task, "draft": draft, "publish": publish}

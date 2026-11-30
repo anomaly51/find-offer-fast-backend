@@ -1,0 +1,42 @@
+name: Mobile API CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: fof-mobile-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  release:
+    if: github.event_name == 'push'
+    uses: anomaly51/general-1-argocd/.github/workflows/deploy-fof-mobile.yaml@main
+    with:
+      deploy: ${{ vars.FOF_DEPLOY_ENABLED == 'true' }}
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: {POSTGRES_DB: fof_test, POSTGRES_USER: test, POSTGRES_PASSWORD: test-only}
+        ports: [5432/tcp]
+        options: --health-cmd "pg_isready -U test -d fof_test" --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:7.4-alpine
+        ports: [6379/tcp]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: {version: '0.9.5', enable-cache: true}
+      - run: uv sync --frozen
+      - name: Lint and real service integration tests
+        env:
+          FOF_TEST_DATABASE_URL: postgresql+psycopg://test:test-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/fof_test
+          FOF_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+        run: |
+          uv run --frozen ruff check app tests
+          uv run --frozen pytest -q

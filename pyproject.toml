@@ -1,84 +1,25 @@
-[tool.ruff]
-
-line-length = 100
-exclude = [".git", ".venv", "venv", "__pycache__", "build", "dist", ".env", ".cache", "poetry.lock"]
-
-
-[tool.ruff.lint]
-
-select = ["E", "W", "F", "I", "B", "C90", "UP"]
-ignore = ["D100", "D104", "B008"]
-
-
-[tool.ruff.lint.isort]
-
-combine-as-imports = true
-lines-after-imports = 2
-
-
-[tool.ruff.format]
-
-quote-style = "double"
-indent-style = "space"
-skip-magic-trailing-comma = false
-
-
-[tool.pytest.ini_options]
-
-testpaths = ["tests"]
-python_files = "test_*.py"
-addopts = "-ra -q --doctest-modules"
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "session"
-asyncio_default_test_loop_scope = "session"
-filterwarnings = [
-    "ignore:'crypt' is deprecated and slated for removal in Python 3.13:DeprecationWarning:passlib\\.utils",
-]
-
-
-[tool.mypy]
-
-python_version = "3.12"
-strict = true
-ignore_missing_imports = true
 [project]
-name = "find-offer-fast-backend"
-version = "0.1.0"
-description = "Group learning and progress tracking for IT careers"
-authors = [
-    {name = "Kostya",email = "fesenko.kostya576@gmail.com"}
-]
-readme = "README.md"
-requires-python = ">=3.12,<4.0"
+name = "studycircle-api"
+version = "0.6.0"
+description = "Find Offer Fast Python API"
+requires-python = ">=3.12,<3.15"
 dependencies = [
-    "fastapi (>=0.135.2,<0.136.0)",
-    "uvicorn (>=0.42.0,<0.43.0)",
-    "sqlalchemy (>=2.0.48,<3.0.0)",
-    "asyncpg (>=0.31.0,<0.32.0)",
-    "pyjwt (>=2.12.1,<3.0.0)",
-    "passlib (>=1.7.4,<2.0.0)",
-    "bcrypt (<4.0.0)",
-    "email-validator (>=2.3.0,<3.0.0)",
-    "aiosqlite (>=0.22.1,<0.23.0)",
-    "python-multipart (>=0.0.22,<0.0.23)",
-    "gspread (>=6.2.1,<7.0.0)",
-    "python-socketio (>=5.16.1,<6.0.0)",
-    "google-auth (>=2.0.0,<3.0.0)",
-    "alembic (>=1.17.0,<2.0.0)",
-    "aio-pika (>=9.6.2,<10.0.0)"
+  "fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1",
+  "sqlalchemy>=2.0,<2.1", "psycopg[binary]>=3.2,<4", "alembic>=1.14,<2",
+  "pydantic-settings>=2.7,<3", "google-auth>=2.38,<3", "requests>=2.32,<3",
+  "python-multipart>=0.0.20,<1", "pillow>=11.1,<13", "firebase-admin>=6.8,<8",
+  "redis>=6,<8", "cachecontrol>=0.14,<1",
 ]
-
-
-[build-system]
-requires = ["poetry-core>=2.0.0,<3.0.0"]
-build-backend = "poetry.core.masonry.api"
 
 [dependency-groups]
-dev = [
-    "pytest (>=9.0.2,<10.0.0)",
-    "pytest-asyncio (>=1.3.0,<2.0.0)",
-    "httpx (>=0.28.1,<0.29.0)",
-    "pre-commit (>=4.5.0,<5.0.0)",
-    "ruff (>=0.15.8,<0.16.0)",
-    "mypy (>=1.19.1,<2.0.0)"
-]
+dev = ["pytest>=8.3,<10", "httpx>=0.28,<1", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
