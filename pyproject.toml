@@ -1,6 +1,6 @@
 [project]
 name = "studycircle-api"
-version = "0.6.0"
+version = "1.0.0"
 description = "Find Offer Fast Python API"
 requires-python = ">=3.12,<3.15"
 dependencies = [
@@ -10,9 +10,6 @@ dependencies = [
   "python-multipart>=0.0.20,<1", "pillow>=11.1,<13",
   "redis>=6,<8", "cachecontrol>=0.14,<1",
 ]
-
-[project.optional-dependencies]
-push = ["firebase-admin>=6.8,<8"]
 
 [dependency-groups]
 dev = ["pytest>=8.3,<10", "httpx>=0.28,<1", "ruff>=0.11,<1"]

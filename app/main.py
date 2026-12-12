@@ -3,51 +3,61 @@ import hashlib
 import io
 import ipaddress
 import logging
+import mimetypes
+import re
 import time
-import warnings
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta
+from pathlib import PurePath
+from typing import Literal
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse, JSONResponse
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 from redis import RedisError
-from sqlalchemy import and_, delete, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from . import schemas as s
-from .auth import active_user, admin_user, identity, issue_session, user_json
+from .auth import active_user, admin_user, identity, issue_session, session_user
 from .auth import router as auth_router
 from .cache import Cache
 from .config import Settings
 from .db import commit, get_db, make_engine
-from .models import (
-    Assignment,
-    AuditEvent,
-    Decision,
-    Device,
-    Notification,
-    Photo,
-    Plan,
-    Report,
-    Review,
-    ReviewTarget,
-    Task,
-    Transfer,
-    User,
-    now,
-    uid,
-)
-from .notifications import worker
+from .models import Attachment, Decision, Report, Review, ReviewTarget, User, now, uid
+from .realtime import Hub
 from .seed import bootstrap
-from .services import audit, get_plan, get_report, notify, plan_json, report_json
+from .services import (
+    Group,
+    attachment_json,
+    audit,
+    current_date,
+    decisions_json,
+    feed_json,
+    get_report,
+    profile_json,
+    rating_json,
+    report_cards,
+    report_detail,
+    review_queue_query,
+    scale_of,
+)
 
 logger = logging.getLogger(__name__)
-Image.MAX_IMAGE_PIXELS = 20_000_000
+# Phone cameras produce up to 50 MP; anything larger is stored as a plain file.
+Image.MAX_IMAGE_PIXELS = 60_000_000
+SAFE_TYPE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$")
 
 
 def auth_address(request, networks):
@@ -63,10 +73,38 @@ def auth_address(request, networks):
     return peer
 
 
+def clean_name(raw: str | None) -> str:
+    """A display name for an uploaded file: no folders, no control characters."""
+    name = PurePath((raw or "").replace("\\", "/")).name
+    name = "".join(char for char in name if char.isprintable()).strip(" .")
+    return name[:200] or "file"
+
+
+def as_picture(content: bytes):
+    """Returns (jpeg, thumbnail) when the upload is a picture, otherwise None."""
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            if image.format not in {"JPEG", "MPO", "PNG", "WEBP"}:
+                return None
+            image.draft("RGB", (2560, 2560))  # decode big JPEGs at a reduced size
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            image.thumbnail((2560, 2560))
+            full = io.BytesIO()
+            image.save(full, "JPEG", quality=88, optimize=True)  # re-encoding drops EXIF/GPS
+            image.thumbnail((480, 480))
+            small = io.BytesIO()
+            image.save(small, "JPEG", quality=80, optimize=True)
+            return full.getvalue(), small.getvalue()
+    except Exception:
+        return None
+
+
 def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     settings = settings or Settings()
     engine = engine or make_engine(settings.database_url)
     cache = Cache(settings)
+    hub = Hub(cache, settings.redis_url)
+    upload_limit = settings.max_upload_mb * 1024 * 1024
 
     @asynccontextmanager
     async def lifespan(app):
@@ -74,39 +112,25 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         if settings.app_env == "production":
             cache.ready()
         bootstrap(engine, settings)
-        push_task = None
-        app.state.fcm_ready = False
-        if settings.fcm_enabled:
-            try:
-                import firebase_admin
-                try:
-                    firebase_app = firebase_admin.get_app()
-                except ValueError:
-                    firebase_app = firebase_admin.initialize_app()
-                firebase_app.credential.get_credential()
-                if not firebase_app.project_id:
-                    raise ValueError("Firebase project ID is missing")
-                app.state.fcm_ready = True
-                push_task = asyncio.create_task(worker(engine))
-            except Exception:
-                logger.warning("FCM credentials are not configured; notifications remain queued")
+        hub.loop = asyncio.get_running_loop()
+        listener = asyncio.create_task(hub.listen()) if cache.client else None
         yield
-        if push_task:
-            push_task.cancel()
+        if listener:
+            listener.cancel()
             with suppress(asyncio.CancelledError):
-                await push_task
+                await listener
         cache.close()
 
     app = FastAPI(title="Find Offer Fast", version=settings.version, lifespan=lifespan)
-    app.state.settings, app.state.engine, app.state.fcm_ready = settings, engine, False
-    app.state.cache = cache
+    app.state.settings, app.state.engine = settings, engine
+    app.state.cache, app.state.hub = cache, hub
     auth_requests = defaultdict(deque)
 
     @app.middleware("http")
     async def request_limits(request, call_next):
         length = request.headers.get("content-length", "0")
-        if not length.isdigit() or int(length) > 11 * 1024 * 1024:
-            return JSONResponse({"detail": "The file is too large."}, status_code=413)
+        if not length.isdigit() or int(length) > upload_limit + 1024 * 1024:
+            return JSONResponse({"detail": "Файл слишком большой."}, status_code=413)
         if request.url.path.startswith("/auth/"):
             # Cloudflare overwrites this header. Trust it only on the private cluster path.
             key = auth_address(request, settings.trusted_proxy_cidrs)
@@ -114,7 +138,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                 try:
                     allowed = await run_in_threadpool(cache.allow_auth, key)
                 except RedisError:
-                    return JSONResponse({"detail": "Please try again later."}, status_code=503)
+                    return JSONResponse({"detail": "Попробуй чуть позже."}, status_code=503)
             else:
                 stamp = time.monotonic()
                 # Local development only. Production always uses the distributed Redis limit.
@@ -128,7 +152,8 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                 if allowed:
                     queue.append(stamp)
             if not allowed:
-                return JSONResponse({"detail": "Please try again in a minute."}, status_code=429)
+                return JSONResponse({"detail": "Слишком часто. Попробуй через минуту."},
+                                    status_code=429)
         response = await call_next(request)
         if (request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and response.status_code < 400 and not request.url.path.startswith("/auth/")):
@@ -138,6 +163,18 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         return response
 
     app.include_router(auth_router)
+
+    def emit(*messages):
+        """Tell open apps what changed. Called after commit; cached reads are dropped first
+        so a phone that refreshes on the event never gets the previous numbers."""
+        cache.invalidate()
+        for to, event in messages:
+            hub.publish(to, event)
+
+    def group_of(db: Session, user: User) -> Group:
+        return Group(db, user.group_id, settings)
+
+    # ---- service ---------------------------------------------------------------------
 
     @app.get("/health/live")
     def live():
@@ -154,369 +191,358 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         except Exception:
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ok", "version": settings.version, "database": "postgresql",
-                "redis": redis_ready, "google_configured": bool(settings.google_client_id),
-                "fcm_ready": app.state.fcm_ready}
+                "redis": redis_ready, "google_configured": bool(settings.google_client_id)}
 
     @app.get("/config")
     def config():
-        return {"google_client_id": settings.google_client_id, "demo_mode": settings.demo_mode}
+        return {"google_client_id": settings.google_client_id, "demo_mode": settings.demo_mode,
+                "daily_max": settings.daily_max, "amount_step": settings.amount_step}
 
     if settings.demo_mode:
         @app.post("/auth/demo")
         def demo_login(body: s.DemoLogin, db: Session = Depends(get_db)):
-            email = "admin@demo.invalid" if body.persona == "admin" else "anya@demo.invalid"
-            user = db.scalar(select(User).where(User.email == email))
-            return issue_session(db, user, 1)
+            user = db.scalar(select(User).where(User.email == f"{body.persona}@demo.invalid"))
+            return issue_session(db, user, settings)
+
+    # ---- people ----------------------------------------------------------------------
 
     @app.get("/me")
-    def me(user: User = Depends(identity)):
-        return user_json(user)
+    def me(user: User = Depends(identity), db: Session = Depends(get_db)):
+        return group_of(db, user).full(user)
 
-    def apply_reminder(db, target, body, actor):
+    @app.put("/me/reminder")
+    def reminder(body: s.ReminderInput, user: User = Depends(active_user),
+                 db: Session = Depends(get_db)):
+        target = db.scalar(select(User).where(User.id == user.id).with_for_update())
         target.reminder_time, target.timezone = body.reminder_time, body.timezone
         target.weekdays = body.weekdays
         target.settings_revision += 1
-        target.settings_updated_by = actor.id
-        audit(db, actor, "reminder_updated", target.id, reminder_time=body.reminder_time,
+        target.settings_updated_by = user.id
+        audit(db, user, "reminder_updated", target.id, reminder_time=body.reminder_time,
               timezone=body.timezone, weekdays=body.weekdays)
         commit(db)
-        return user_json(target)
-
-    @app.put("/me/reminder")
-    def reminder(body: s.ReminderInput, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        target = db.scalar(select(User).where(User.id == user.id).with_for_update())
-        return apply_reminder(db, target, body, user)
+        return group_of(db, target).full(target)
 
     @app.get("/members")
     def members(user: User = Depends(admin_user), db: Session = Depends(get_db)):
-        query = select(User).where(User.group_id == user.group_id)
-        if settings.demo_mode:
-            query = query.where(User.email != settings.admin_email)
-        return [user_json(member) for member in db.scalars(query.order_by(User.created_at))]
+        group = group_of(db, user)
+        people = list(group.users.values())
+        return {
+            "pending": [group.full(p) for p in people if p.status == "pending"],
+            "members": [group.full(p) for p in sorted(
+                (p for p in people if p.status != "pending"),
+                key=lambda p: (p.role != "admin", p.created_at, p.id))],
+        }
 
     @app.patch("/members/{user_id}")
     def member_status(user_id: UUID, body: s.MemberUpdate, user: User = Depends(admin_user),
                       db: Session = Depends(get_db)):
         target = db.scalar(select(User).where(User.id == str(user_id)).with_for_update())
         if target is None or target.group_id != user.group_id:
-            raise HTTPException(404, "Member not found.")
+            raise HTTPException(404, "Участник не найден.")
         if target.role == "admin":
-            raise HTTPException(409, "You cannot disable an administrator.")
+            raise HTTPException(409, "Администратора выключить нельзя.")
         target.status = body.status
         audit(db, user, "membership_updated", target.id, status=body.status)
         commit(db)
-        return user_json(target)
+        group = group_of(db, user)
+        emit(([target.id], {"type": "access", "status": body.status}),
+             ([p for p in group.active_ids() if p != target.id], {"type": "refresh"}))
+        return group.full(target)
 
-    @app.put("/members/{user_id}/reminder")
-    def member_reminder(user_id: UUID, body: s.ReminderInput, user: User = Depends(admin_user),
-                        db: Session = Depends(get_db)):
-        target = db.scalar(select(User).where(User.id == str(user_id)).with_for_update())
-        if target is None or target.group_id != user.group_id:
-            raise HTTPException(404, "Member not found.")
-        return apply_reminder(db, target, body, user)
+    @app.get("/users/{user_id}/profile")
+    def profile(user_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
+        group = group_of(db, user)
+        target = group.users.get(str(user_id))
+        if target is None or target.status == "pending":
+            raise HTTPException(404, "Участник не найден.")
+        return profile_json(db, group, user, target)
 
-    @app.get("/plans")
-    def plans(user: User = Depends(active_user), db: Session = Depends(get_db)):
-        query = select(Plan).where(Plan.group_id == user.group_id)
-        if user.role != "admin":
-            query = query.join(Assignment).where(Assignment.user_id == user.id)
-        return cache.read_through(f"plans:{user.group_id}:{user.id}:{user.role}", lambda: [
-            plan_json(db, plan, user) for plan in db.scalars(query.order_by(Plan.created_at))
-        ])
+    # ---- reading ---------------------------------------------------------------------
 
-    @app.post("/plans", status_code=201)
-    def create_plan(body: s.PlanInput, user: User = Depends(admin_user), db: Session = Depends(get_db)):
-        try:
-            end = body.start_date.replace(year=body.start_date.year + 1) - timedelta(days=1)
-        except ValueError:
-            end = body.start_date.replace(year=body.start_date.year + 1, day=28)
-        plan = Plan(group_id=user.group_id, title=body.title, direction=body.direction,
-                    goal=body.goal, start_date=str(body.start_date), end_date=str(end), created_by=user.id)
-        db.add(plan)
-        db.flush()
-        db.add(Assignment(plan_id=plan.id, user_id=user.id))
-        audit(db, user, "plan_created", plan.id)
-        commit(db)
-        return plan_json(db, plan, user)
-
-    @app.post("/plans/{plan_id}/tasks", status_code=201)
-    def create_task(plan_id: UUID, body: s.TaskInput, user: User = Depends(admin_user),
-                    db: Session = Depends(get_db)):
-        plan = get_plan(db, str(plan_id), user)
-        if body.due_date and not plan.start_date <= str(body.due_date) <= plan.end_date:
-            raise HTTPException(422, "The task due date is outside the plan.")
-        task = Task(plan_id=plan.id, title=body.title, description=body.description,
-                    month=body.month, due_date=str(body.due_date) if body.due_date else None)
-        db.add(task)
-        db.flush()
-        audit(db, user, "task_created", task.id)
-        commit(db)
-        return plan_json(db, plan, user)
-
-    @app.put("/plans/{plan_id}/assignments")
-    def assignments(plan_id: UUID, body: s.AssignmentInput, user: User = Depends(admin_user),
-                    db: Session = Depends(get_db)):
-        plan = get_plan(db, str(plan_id), user)
-        db.scalar(select(Plan).where(Plan.id == plan.id).with_for_update())
-        ids = {str(value) for value in body.user_ids}
-        active = set(db.scalars(select(User.id).where(
-            User.id.in_(ids), User.group_id == user.group_id, User.status == "active"
-        )))
-        if ids != active:
-            raise HTTPException(422, "Only active group members can be assigned.")
-        db.execute(delete(Assignment).where(Assignment.plan_id == plan.id))
-        for member_id in ids:
-            db.add(Assignment(plan_id=plan.id, user_id=member_id))
-        audit(db, user, "assignments_updated", plan.id, user_ids=sorted(ids))
-        commit(db)
-        return plan_json(db, plan, user)
+    @app.get("/feed")
+    def feed(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        return feed_json(db, group_of(db, user), user)
 
     @app.get("/review-queue")
-    def review_queue(limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0),
-                     user: User = Depends(active_user), db: Session = Depends(get_db)):
-        query = select(Report).join(ReviewTarget).outerjoin(Review, and_(
-            Review.report_id == Report.id, Review.reviewer_id == user.id
-        )).outerjoin(Decision, Decision.report_id == Report.id).where(
-            Report.group_id == user.group_id, Report.status == "published",
-            ReviewTarget.user_id == user.id, Review.report_id.is_(None), Decision.report_id.is_(None),
-        ).order_by(Report.published_at, Report.id).limit(limit).offset(offset)
-        return cache.read_through(f"queue:{user.group_id}:{user.id}:{limit}:{offset}", lambda: [
-            report_json(db, report, user) for report in db.scalars(query)
-        ])
+    def review_queue(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        reports = list(db.scalars(review_queue_query(user).limit(50)))
+        return report_cards(db, group_of(db, user), reports, user, detail=True)
 
-    @app.get("/reports")
-    def reports(mine: bool = False, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
-                user: User = Depends(active_user), db: Session = Depends(get_db)):
-        query = select(Report).where(Report.group_id == user.group_id, Report.status == "published")
-        if mine:
-            query = query.where(Report.author_id == user.id)
-        return cache.read_through(
-            f"reports:{user.group_id}:{user.id}:{mine}:{limit}:{offset}",
-            lambda: [report_json(db, report, user) for report in db.scalars(
-                query.order_by(Report.published_at.desc()).limit(limit).offset(offset)
-            )],
-        )
+    @app.get("/rating")
+    def rating(period: Literal["week", "month", "all"] = "month",
+               user: User = Depends(active_user), db: Session = Depends(get_db)):
+        key = f"rating:{user.id}:{period}:{current_date(settings)}"
+        return cache.read_through(key, lambda: rating_json(db, group_of(db, user), user, period))
+
+    @app.get("/decisions")
+    def decisions(user: User = Depends(admin_user), db: Session = Depends(get_db)):
+        return decisions_json(db, group_of(db, user), user)
 
     @app.get("/reports/{report_id}")
-    def read_report(report_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        return report_json(db, get_report(db, str(report_id), user), user)
+    def read_report(report_id: UUID, user: User = Depends(active_user),
+                    db: Session = Depends(get_db)):
+        return report_detail(db, group_of(db, user), get_report(db, str(report_id), user), user)
+
+    # ---- writing a report ------------------------------------------------------------
+
+    def remove_files(items):
+        for item in items:
+            for name in (item.filename, item.thumb):
+                if name:
+                    (settings.upload_dir / name).unlink(missing_ok=True)
+
+    def published_on(db: Session, author_id: str, day: str, except_id: str = ""):
+        return db.scalar(select(Report.id).where(
+            Report.author_id == author_id, Report.learning_date == day,
+            Report.status == "published", Report.id != except_id))
 
     @app.post("/reports")
-    def draft(body: s.ReportInput, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        db.scalar(select(User).where(User.id == user.id).with_for_update())
-        task = db.get(Task, str(body.task_id))
-        if task is None:
-            raise HTTPException(404, "Task not found.")
-        plan = get_plan(db, task.plan_id, user)
-        if db.get(Assignment, (plan.id, user.id)) is None:
-            raise HTTPException(403, "This plan is not assigned to you.")
-        today = datetime.now(ZoneInfo(user.timezone)).date()
-        if not plan.start_date <= str(body.learning_date) <= min(str(today), plan.end_date):
-            raise HTTPException(422, "Choose a learning date within the plan and no later than today.")
-        existing = db.scalar(select(Report).where(
-            Report.author_id == user.id, Report.operation_id == str(body.operation_id)
-        ))
-        if existing:
-            if existing.task_id != str(body.task_id) or existing.learning_date != str(body.learning_date):
-                raise HTTPException(409, "This publication key has already been used.")
-            if existing.status == "published" and existing.text != body.text:
-                raise HTTPException(409, "Published reports cannot be edited.")
-            if existing.status == "draft":
-                existing.text, existing.minutes = body.text, body.minutes
-                commit(db)
-            return report_json(db, existing, user)
-        report = Report(group_id=user.group_id, author_id=user.id, operation_id=str(body.operation_id),
-                        task_id=str(body.task_id), learning_date=str(body.learning_date),
-                        text=body.text, minutes=body.minutes)
-        db.add(report)
+    def draft(body: s.ReportInput, user: User = Depends(active_user),
+              db: Session = Depends(get_db)):
+        """Creates or updates today's draft. A retry with the same operation_id is safe."""
+        # Serialize one person's writes; two phones cannot create two reports for a day.
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        today = current_date(settings).isoformat()
+        operation_id = str(body.operation_id)
+        report = db.scalar(select(Report).where(
+            Report.author_id == user.id, Report.operation_id == operation_id))
+        stale = []
+        if report is not None and report.status == "published":
+            return report_detail(db, group_of(db, user), report, user)
+        if report is None:
+            if published_on(db, user.id, today):
+                raise HTTPException(409, "Отчёт за сегодня уже отправлен.")
+            report = db.scalar(select(Report).where(
+                Report.author_id == user.id, Report.status == "draft").with_for_update())
+            if report is None:
+                report = Report(group_id=user.group_id, author_id=user.id, text=body.text,
+                                operation_id=operation_id, learning_date=today)
+                db.add(report)
+            else:
+                # A new attempt starts clean: files from an abandoned draft do not leak in.
+                stale = list(db.scalars(select(Attachment).where(
+                    Attachment.report_id == report.id)))
+                for item in stale:
+                    db.delete(item)
+                report.operation_id = operation_id
+        report.text, report.minutes, report.learning_date = body.text, body.minutes, today
         commit(db)
-        return report_json(db, report, user)
+        remove_files(stale)
+        return report_detail(db, group_of(db, user), report, user)
 
-    @app.post("/reports/{report_id}/photos")
-    def upload_photo(report_id: UUID, file: UploadFile = File(...),
-                     user: User = Depends(active_user), db: Session = Depends(get_db)):
-        report = get_report(db, str(report_id), user, lock=True)
-        if report.author_id != user.id or report.status != "draft":
-            raise HTTPException(403, "You can only add photos to your own draft.")
-        data = file.file.read(10 * 1024 * 1024 + 1)
-        if len(data) > 10 * 1024 * 1024:
-            raise HTTPException(413, "Photos must be no larger than 10 MB.")
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                image = Image.open(io.BytesIO(data))
-                if image.format not in {"JPEG", "PNG", "WEBP"} or image.width * image.height > 20_000_000:
-                    raise ValueError("Invalid image")
-                image = ImageOps.exif_transpose(image).convert("RGB")
-                image.thumbnail((2000, 2000))
-                result = io.BytesIO()
-                image.save(result, format="JPEG", quality=85)
-                data = result.getvalue()
-        except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError,
-                Image.DecompressionBombWarning) as exc:
-            raise HTTPException(422, "Use a JPEG, PNG or WebP image of up to 20 megapixels.") from exc
-        digest = hashlib.sha256(data).hexdigest()
-        duplicate = db.scalar(select(Photo).where(Photo.report_id == report.id, Photo.digest == digest))
-        if duplicate:
-            return {"id": duplicate.id, "url": f"/photos/{duplicate.id}"}
-        if len(list(db.scalars(select(Photo.id).where(Photo.report_id == report.id)))) >= 5:
-            raise HTTPException(422, "Up to 5 photos are allowed.")
-        photo = Photo(id=uid(), report_id=report.id, digest=digest, filename=f"{uid()}.jpg")
-        path = settings.upload_dir / photo.filename
-        path.write_bytes(data)
-        db.add(photo)
-        try:
-            commit(db)
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
-        return {"id": photo.id, "url": f"/photos/{photo.id}"}
-
-    @app.get("/photos/{photo_id}")
-    def read_photo(photo_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        photo = db.get(Photo, str(photo_id))
-        if photo is None:
-            raise HTTPException(404, "Photo not found.")
-        get_report(db, photo.report_id, user)
-        path = settings.upload_dir / photo.filename
-        if not path.is_file():
-            raise HTTPException(404, "Photo not found.")
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
-
-    @app.post("/reports/{report_id}/publish")
-    def publish(report_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        # Lock author first: concurrent reports for the same direction/day must serialize.
-        db.scalar(select(User).where(User.id == user.id).with_for_update())
+    def own_draft(db: Session, report_id: UUID, user: User) -> Report:
         report = get_report(db, str(report_id), user, lock=True)
         if report.author_id != user.id:
-            raise HTTPException(403, "You can only publish your own report.")
-        if report.status == "published":
-            return report_json(db, report, user)
-        task = db.get(Task, report.task_id)
-        plan = get_plan(db, task.plan_id, user)
-        if db.get(Assignment, (plan.id, user.id)) is None:
-            raise HTTPException(403, "This plan is no longer assigned to you.")
-        duplicate = db.scalar(select(Report.id).join(Task).join(Plan).where(
-            Report.author_id == user.id, Report.learning_date == report.learning_date,
-            Report.status == "published", Plan.direction == plan.direction,
-        ).limit(1))
-        if duplicate:
-            raise HTTPException(409, "A report for this learning track has already been published for this day.")
-        report.status, report.published_at = "published", now()
-        for target in db.scalars(select(User).where(
-            User.group_id == user.group_id, User.status == "active", User.id != user.id,
-            User.google_sub.is_not(None) if not settings.demo_mode else User.email != settings.admin_email,
-        )):
-            db.add(ReviewTarget(report_id=report.id, user_id=target.id))
-            notify(db, target.id, report.id, "new_report")
-        audit(db, user, "report_published", report.id)
+            raise HTTPException(403, "Это не твой отчёт.")
+        if report.status != "draft":
+            raise HTTPException(409, "Отчёт уже отправлен, его нельзя менять.")
+        return report
+
+    @app.post("/reports/{report_id}/attachments")
+    def upload(report_id: UUID, file: UploadFile = File(...), user: User = Depends(active_user),
+               db: Session = Depends(get_db)):
+        report = own_draft(db, report_id, user)
+        content = file.file.read(upload_limit + 1)
+        if len(content) > upload_limit:
+            raise HTTPException(413, f"Файл больше {settings.max_upload_mb} МБ.")
+        if not content:
+            raise HTTPException(422, "Файл пустой.")
+        digest = hashlib.sha256(content).hexdigest()
+        existing = list(db.scalars(select(Attachment).where(Attachment.report_id == report.id)))
+        for item in existing:
+            if item.digest == digest:  # the same file sent twice after a network retry
+                return attachment_json(item)
+        if len(existing) >= settings.max_attachments:
+            raise HTTPException(409, f"Не больше {settings.max_attachments} вложений.")
+        name, key = clean_name(file.filename), uid()
+        position = max((item.position for item in existing), default=-1) + 1
+        picture = as_picture(content)
+        if picture:
+            full, small = picture
+            filename, thumb = f"{key}.jpg", f"{key}.thumb.jpg"
+            (settings.upload_dir / filename).write_bytes(full)
+            (settings.upload_dir / thumb).write_bytes(small)
+            item = Attachment(id=key, report_id=report.id, kind="image", size=len(full),
+                              name=str(PurePath(name).with_suffix(".jpg")),
+                              content_type="image/jpeg", digest=digest, filename=filename,
+                              thumb=thumb, position=position)
+        else:
+            declared = (file.content_type or "").split(";")[0].strip().lower()
+            guessed = mimetypes.guess_type(name)[0]
+            content_type = guessed or (declared if SAFE_TYPE.match(declared) else "")
+            filename = f"{key}.bin"
+            (settings.upload_dir / filename).write_bytes(content)
+            item = Attachment(id=key, report_id=report.id, kind="file", size=len(content),
+                              name=name, content_type=content_type or "application/octet-stream",
+                              digest=digest, filename=filename, position=position)
+        db.add(item)
+        try:
+            commit(db)
+        except HTTPException:
+            remove_files([item])
+            raise
+        return attachment_json(item)
+
+    @app.delete("/attachments/{attachment_id}", status_code=204)
+    def delete_attachment(attachment_id: UUID, user: User = Depends(active_user),
+                          db: Session = Depends(get_db)):
+        item = db.get(Attachment, str(attachment_id))
+        if item is None:
+            return Response(status_code=204)
+        own_draft(db, UUID(item.report_id), user)
+        db.delete(item)
         commit(db)
-        return report_json(db, report, user)
+        remove_files([item])
+        return Response(status_code=204)
+
+    @app.get("/attachments/{attachment_id}")
+    def read_attachment(attachment_id: UUID, thumb: bool = False,
+                        user: User = Depends(active_user), db: Session = Depends(get_db)):
+        item = db.get(Attachment, str(attachment_id))
+        if item is None:
+            raise HTTPException(404, "Файл не найден.")
+        get_report(db, item.report_id, user)  # drafts are visible to their author only
+        path = settings.upload_dir / (item.thumb if thumb and item.thumb else item.filename)
+        if not path.is_file():
+            raise HTTPException(404, "Файл не найден.")
+        picture = item.kind == "image"
+        return FileResponse(
+            path, media_type="image/jpeg" if picture else item.content_type, filename=item.name,
+            content_disposition_type="inline" if picture else "attachment")
+
+    @app.post("/reports/{report_id}/publish")
+    def publish(report_id: UUID, user: User = Depends(active_user),
+                db: Session = Depends(get_db)):
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        report = get_report(db, str(report_id), user, lock=True)
+        if report.author_id != user.id:
+            raise HTTPException(403, "Это не твой отчёт.")
+        group = group_of(db, user)
+        if report.status == "published":
+            return report_detail(db, group, report, user)
+        today = current_date(settings).isoformat()
+        if published_on(db, user.id, today, except_id=report.id):
+            raise HTTPException(409, "Отчёт за сегодня уже отправлен.")
+        report.status, report.published_at, report.learning_date = "published", now(), today
+        report.scale = scale_of(user)
+        reviewers = [member for member in group.active_ids() if member != user.id]
+        for member in reviewers:
+            db.add(ReviewTarget(report_id=report.id, user_id=member))
+        audit(db, user, "report_published", report.id, reviewers=reviewers)
+        commit(db)
+        emit((reviewers, {"type": "new_report", "report_id": report.id,
+                          "author_name": group.brief(user.id)["short_name"]}),
+             ([user.id], {"type": "refresh"}))
+        return report_detail(db, group, report, user)
+
+    # ---- rating a report -------------------------------------------------------------
+
+    def check_amount(value: int):
+        if value > settings.daily_max or value % settings.amount_step:
+            raise HTTPException(
+                422, f"Сумма — от 0 до {settings.daily_max} ₴ с шагом {settings.amount_step}.")
 
     @app.put("/reports/{report_id}/review")
     def review(report_id: UUID, body: s.ReviewInput, user: User = Depends(active_user),
                db: Session = Depends(get_db)):
         report = get_report(db, str(report_id), user, lock=True)
+        if report.status != "published":
+            raise HTTPException(409, "Отчёт ещё не отправлен.")
         if report.author_id == user.id:
-            raise HTTPException(403, "You cannot review your own report.")
-        if report.status != "published" or db.get(Decision, report.id):
-            raise HTTPException(409, "Reviews are closed.")
+            raise HTTPException(403, "Свой отчёт оценивать нельзя.")
         if db.get(ReviewTarget, (report.id, user.id)) is None:
-            raise HTTPException(403, "You were not a group member when this report was published.")
-        entry = db.get(Review, (report.id, user.id))
-        if entry is None:
-            entry = Review(report_id=report.id, reviewer_id=user.id, amount_minor=body.amount_minor)
-            db.add(entry)
-        entry.amount_minor, entry.comment, entry.updated_at = body.amount_minor, body.comment, now()
-        audit(db, user, "review_updated", report.id, amount_minor=body.amount_minor)
+            raise HTTPException(403, "Этот отчёт отправили до того, как ты вошёл в группу.")
+        if db.get(Decision, report.id):
+            raise HTTPException(409, "Оценки закрыты: решение уже принято.")
+        if report.scale == "money":
+            check_amount(body.value)
+        elif body.value > 10:
+            raise HTTPException(422, "Оценка — от 0 до 10.")
+        item = db.get(Review, (report.id, user.id))
+        if item is None:
+            item = Review(report_id=report.id, reviewer_id=user.id)
+            db.add(item)
+        item.value, item.comment, item.updated_at = body.value, body.comment, now()
+        audit(db, user, "review_saved", report.id, value=body.value)
         commit(db)
-        return report_json(db, report, user)
+        group = group_of(db, user)
+        emit((group.active_ids(), {"type": "review", "report_id": report.id}))
+        return report_detail(db, group, report, user)
 
     @app.post("/reports/{report_id}/decision")
     def decide(report_id: UUID, body: s.DecisionInput, user: User = Depends(admin_user),
                db: Session = Depends(get_db)):
         report = get_report(db, str(report_id), user, lock=True)
         if report.status != "published":
-            raise HTTPException(409, "This report has not been published yet.")
+            raise HTTPException(409, "Отчёт ещё не отправлен.")
+        if report.scale != "money":
+            raise HTTPException(409, "За этот отчёт деньги не платятся — только баллы.")
+        check_amount(body.amount)
+        group = group_of(db, user)
         existing = db.get(Decision, report.id)
-        if existing:
-            if existing.amount_minor != body.amount_minor or existing.reason != body.reason:
-                raise HTTPException(409, "The payout has already been approved.")
-            return report_json(db, report, user)
-        snapshot = [{"user_id": r.reviewer_id, "amount_minor": r.amount_minor, "comment": r.comment}
-                    for r in db.scalars(select(Review).where(Review.report_id == report.id))]
-        db.add(Decision(report_id=report.id, approved_by=user.id, amount_minor=body.amount_minor,
-                        reason=body.reason, review_snapshot=snapshot, self_approved=report.author_id == user.id))
-        audit(db, user, "payout_approved", report.id, amount_minor=body.amount_minor,
-              self_approved=report.author_id == user.id)
-        notify(db, report.author_id, report.id, "payout_approved")
+        if existing is not None:
+            if existing.amount != body.amount:
+                raise HTTPException(409, f"Решение уже принято: {existing.amount} ₴.")
+            return report_detail(db, group, report, user)
+        reviews = list(db.scalars(select(Review).where(Review.report_id == report.id)))
+        snapshot = [{"reviewer_id": item.reviewer_id, "value": item.value,
+                     "comment": item.comment} for item in reviews]
+        db.add(Decision(report_id=report.id, approved_by=user.id, amount=body.amount,
+                        reason=body.comment, review_snapshot=snapshot))
+        audit(db, user, "decision_made", report.id, amount=body.amount)
         commit(db)
-        return report_json(db, report, user)
+        emit(([report.author_id], {"type": "decision", "report_id": report.id,
+                                   "amount": body.amount}),
+             ([member for member in group.active_ids() if member != report.author_id],
+              {"type": "refresh"}))
+        return report_detail(db, group, report, user)
 
-    @app.post("/reports/{report_id}/transfer")
-    def mark_transfer(report_id: UUID, body: s.TransferInput, user: User = Depends(admin_user),
-                      db: Session = Depends(get_db)):
-        report = get_report(db, str(report_id), user, lock=True)
-        decision = db.get(Decision, report.id)
-        if decision is None or decision.amount_minor == 0:
-            raise HTTPException(409, "There is no amount to transfer.")
-        if body.sent_at > now() + 300:
-            raise HTTPException(422, "The transfer date cannot be in the future.")
-        if db.get(Transfer, report.id) is None:
-            db.add(Transfer(report_id=report.id, amount_minor=decision.amount_minor,
-                            sent_by=user.id, sent_at=body.sent_at))
-            audit(db, user, "transfer_marked", report.id, amount_minor=decision.amount_minor)
-            notify(db, report.author_id, report.id, "transfer_sent")
-            commit(db)
-        return report_json(db, report, user)
+    # ---- live events -----------------------------------------------------------------
 
-    @app.post("/reports/{report_id}/receipt")
-    def receipt(report_id: UUID, body: s.ReceiptInput, user: User = Depends(active_user),
-                db: Session = Depends(get_db)):
-        report = get_report(db, str(report_id), user, lock=True)
-        transfer = db.get(Transfer, report.id)
-        if report.author_id != user.id:
-            raise HTTPException(403, "Only the recipient can confirm receipt.")
-        if transfer is None:
-            raise HTTPException(409, "The sender has not recorded the transfer yet.")
-        if transfer.received_at:
-            if not body.received:
-                raise HTTPException(409, "Receipt has already been confirmed.")
-            return report_json(db, report, user)
-        transfer.received_at = now() if body.received else None
-        transfer.disputed = not body.received
-        audit(db, user, "receipt_confirmed" if body.received else "transfer_disputed", report.id)
-        commit(db)
-        return report_json(db, report, user)
+    def socket_identity(token: str):
+        with Session(engine) as db:
+            user = session_user(db, token, settings.session_days * 86400)
+            if user is None or user.status == "disabled":
+                return None
+            return user.id
 
-    @app.get("/reports/{report_id}/history")
-    def history(report_id: UUID, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        report = get_report(db, str(report_id), user)
-        return [{"action": event.action, "actor": db.get(User, event.actor_id).name,
-                 "created_at": event.created_at, "data": event.data}
-                for event in db.scalars(select(AuditEvent).where(
-                    AuditEvent.object_id == report.id, AuditEvent.group_id == user.group_id
-                ).order_by(AuditEvent.created_at))]
+    @app.websocket("/ws")
+    async def events(websocket: WebSocket):
+        scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
+        user_id = None
+        if scheme.lower() == "bearer" and token:
+            user_id = await run_in_threadpool(socket_identity, token.strip())
+        if user_id is None:
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        queue = hub.join(user_id)
 
-    @app.put("/devices")
-    def register_device(body: s.DeviceInput, user: User = Depends(active_user), db: Session = Depends(get_db)):
-        db.execute(delete(Device).where(Device.token == body.token,
-                                       Device.installation_id != str(body.installation_id)))
-        device = db.get(Device, str(body.installation_id))
-        if device is None:
-            db.add(Device(installation_id=str(body.installation_id), user_id=user.id, token=body.token))
-        else:
-            device.user_id, device.token = user.id, body.token
-        commit(db)
-        return {"ok": True}
+        async def pump():
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=25)
+                except TimeoutError:
+                    # Quiet moment: keep proxies from closing the socket, and drop people
+                    # who signed out or were switched off.
+                    if await run_in_threadpool(socket_identity, token.strip()) is None:
+                        await websocket.close(code=4401)
+                        return
+                    event = {"type": "ping"}
+                await websocket.send_json(event)
 
-    @app.get("/notifications")
-    def notifications(after: int = Query(0, ge=0), user: User = Depends(active_user),
-                      db: Session = Depends(get_db)):
-        return [{"id": item.id, "report_id": item.report_id, "kind": item.kind,
-                 "created_at": item.created_at} for item in db.scalars(select(Notification).where(
-                     Notification.user_id == user.id, Notification.created_at >= after
-                 ).order_by(Notification.created_at).limit(200))]
+        sender = asyncio.create_task(pump())
+        try:
+            while not sender.done():
+                await websocket.receive_text()  # clients only listen; this notices a hang-up
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            sender.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await sender
+            hub.leave(user_id, queue)
 
     return app
 

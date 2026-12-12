@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,12 +15,17 @@ class Settings(BaseSettings):
     redis_prefix: str = "fof:v1"
     cache_seconds: int = 15
     trusted_proxy_cidrs: list[str] = ["10.42.0.0/16"]
-    version: str = "0.6.0"
+    version: str = "1.0.0"
     app_env: Literal["development", "test", "production"] = "development"
     demo_mode: bool = False
     upload_dir: Path = Path("data/photos")
-    fcm_enabled: bool = False
-    session_days: int = 14
+    session_days: int = 30
+    # The whole group lives by one calendar: a report belongs to the day it was sent on.
+    group_timezone: str = "Europe/Kyiv"
+    daily_max: int = 500  # hryvnias a friend can earn per day
+    amount_step: int = 50
+    max_upload_mb: int = 20
+    max_attachments: int = 10
 
     @field_validator("admin_email")
     @classmethod
@@ -27,6 +33,12 @@ class Settings(BaseSettings):
         value = value.strip().lower()
         if "@" not in value or " " in value:
             raise ValueError("Invalid admin email")
+        return value
+
+    @field_validator("group_timezone")
+    @classmethod
+    def known_timezone(cls, value: str) -> str:
+        ZoneInfo(value)
         return value
 
     @model_validator(mode="after")
