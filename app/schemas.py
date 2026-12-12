@@ -56,6 +56,11 @@ class ReviewInput(Input):
     comment: str = Field(default="", max_length=1000)
 
 
+class MessageInput(Input):
+    operation_id: UUID
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class DecisionInput(Input):
     amount: int = Field(ge=0, le=100000, strict=True)
     comment: str = Field(default="", max_length=1000)

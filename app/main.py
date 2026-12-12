@@ -35,23 +35,39 @@ from .auth import router as auth_router
 from .cache import Cache
 from .config import Settings
 from .db import commit, get_db, make_engine
-from .models import Attachment, Decision, Report, Review, ReviewTarget, User, now, uid
+from .models import (
+    Attachment,
+    Decision,
+    Report,
+    Review,
+    ReviewMessage,
+    ReviewTarget,
+    User,
+    now,
+    uid,
+)
 from .realtime import Hub
 from .seed import bootstrap
 from .services import (
     Group,
+    add_message,
     attachment_json,
     audit,
     current_date,
     decisions_json,
     feed_json,
     get_report,
+    last_seq,
+    mark_read,
     profile_json,
     rating_json,
     report_cards,
     report_detail,
     review_queue_query,
     scale_of,
+    thread_json,
+    title_of,
+    unread_threads,
 )
 
 logger = logging.getLogger(__name__)
@@ -460,15 +476,96 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         elif body.value > 10:
             raise HTTPException(422, "Оценка — от 0 до 10.")
         item = db.get(Review, (report.id, user.id))
+        first, line = item is None, None
         if item is None:
-            item = Review(report_id=report.id, reviewer_id=user.id)
+            item = Review(report_id=report.id, reviewer_id=user.id, value=body.value,
+                          comment=body.comment)
             db.add(item)
-        item.value, item.comment, item.updated_at = body.value, body.comment, now()
+            # The comment opens the talk about this rating.
+            if body.comment:
+                line = add_message(db, report.id, user.id, user, body=body.comment)
+        else:
+            note = body.comment if body.comment != item.comment else ""
+            if body.value != item.value:
+                line = add_message(db, report.id, user.id, user, kind="change", body=note,
+                                   old=item.value, new=body.value)
+            elif note:
+                line = add_message(db, report.id, user.id, user, body=note)
+            item.value = body.value
+            if body.comment:  # changing the number alone does not erase what was said
+                item.comment = body.comment
+        item.updated_at = now()
         audit(db, user, "review_saved", report.id, value=body.value)
         commit(db)
         group = group_of(db, user)
-        emit((group.active_ids(), {"type": "review", "report_id": report.id}))
+        events = [(group.active_ids(), {"type": "review", "report_id": report.id})]
+        if line is not None:
+            events.append(message_event(group, report, item, line, first=first))
+        emit(*events)
         return report_detail(db, group, report, user)
+
+    # ---- talking about a rating ------------------------------------------------------
+
+    def message_event(group: Group, report: Report, item: Review, line: ReviewMessage,
+                      first: bool = False):
+        """For the two people in the talk: enough to show a banner without asking again."""
+        return ([item.reviewer_id, report.author_id], {
+            "type": "message", "report_id": report.id, "reviewer_id": item.reviewer_id,
+            "message_id": line.id, "seq": line.seq, "kind": line.kind, "text": line.text,
+            "old_value": line.old_value, "new_value": line.new_value,
+            "from": group.brief(line.author_id), "value": item.value, "scale": report.scale,
+            "title": title_of(report.text), "report_author_id": report.author_id,
+            "first": first})
+
+    def rating_of(db: Session, report_id: UUID, reviewer_id: UUID, user: User,
+                  lock: bool = False):
+        report = get_report(db, str(report_id), user, lock=lock)
+        item = db.get(Review, (report.id, str(reviewer_id)))
+        if report.status != "published" or item is None:
+            raise HTTPException(404, "Оценка не найдена.")
+        return report, item
+
+    @app.get("/threads")
+    def threads(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        return unread_threads(db, group_of(db, user), user)
+
+    @app.get("/reports/{report_id}/reviews/{reviewer_id}/thread")
+    def read_thread(report_id: UUID, reviewer_id: UUID, user: User = Depends(active_user),
+                    db: Session = Depends(get_db)):
+        report, item = rating_of(db, report_id, reviewer_id, user)
+        data = thread_json(db, group_of(db, user), report, item, user)
+        if data["hidden"]:
+            raise HTTPException(403, "Сначала поставь свою оценку.")
+        return data
+
+    @app.post("/reports/{report_id}/reviews/{reviewer_id}/messages")
+    def write_message(report_id: UUID, reviewer_id: UUID, body: s.MessageInput,
+                      user: User = Depends(active_user), db: Session = Depends(get_db)):
+        report, item = rating_of(db, report_id, reviewer_id, user, lock=True)
+        if user.id not in (item.reviewer_id, report.author_id):
+            raise HTTPException(
+                403, "Писать здесь могут только автор отчёта и тот, кто поставил оценку.")
+        group = group_of(db, user)
+        sent = db.scalar(select(ReviewMessage.id).where(
+            ReviewMessage.author_id == user.id,
+            ReviewMessage.operation_id == str(body.operation_id)))
+        if sent is None:  # a retry with the same operation_id writes nothing twice
+            line = add_message(db, report.id, item.reviewer_id, user, body=body.text,
+                               operation_id=str(body.operation_id))
+            commit(db)
+            emit(message_event(group, report, item, line))
+        return thread_json(db, group, report, item, user)
+
+    @app.post("/reports/{report_id}/reviews/{reviewer_id}/read", status_code=204)
+    def read_mark(report_id: UUID, reviewer_id: UUID, user: User = Depends(active_user),
+                  db: Session = Depends(get_db)):
+        report, item = rating_of(db, report_id, reviewer_id, user)
+        if user.id in (item.reviewer_id, report.author_id) and mark_read(
+                db, report.id, item.reviewer_id, user.id,
+                last_seq(db, report.id, item.reviewer_id)):
+            commit(db)
+            hub.publish([user.id], {"type": "refresh"})  # the person's other screens catch up
+        return Response(status_code=204)
 
     @app.post("/reports/{report_id}/decision")
     def decide(report_id: UUID, body: s.DecisionInput, user: User = Depends(admin_user),

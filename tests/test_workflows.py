@@ -281,6 +281,101 @@ def test_friends_are_rated_in_money_and_admin_decides(scenario):
         assert sorted(item["value"] for item in snapshot) == [400, 500]
 
 
+def test_a_rating_opens_a_talk_between_reviewer_and_author(scenario):
+    client, vanya, ira, admin = (scenario[key] for key in ("client", "vanya", "ira", "admin"))
+    report = scenario["publish"]()
+    base = f'/reports/{report["id"]}/reviews/{ira["id"]}'
+
+    def talk(person, expect=200):
+        response = client.get(base + "/thread", headers=person["headers"])
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    def say(person, words, operation_id=None, expect=200):
+        response = client.post(base + "/messages", headers=person["headers"], json={
+            "operation_id": operation_id or str(uuid4()), "text": words})
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    # No rating, no talk.
+    assert client.get(base + "/thread", headers=vanya["headers"]).status_code == 404
+    # The comment is the first line, and it is news for the report's author.
+    scenario["rate"](report, ira, 300, "мало практики")
+    thread = talk(vanya)
+    assert [(m["kind"], m["text"], m["is_mine"]) for m in thread["messages"]] == [
+        ("text", "мало практики", False)]
+    assert thread["is_author"] and thread["can_write"] and not thread["can_change"]
+    assert thread["value"] == 300 and thread["scale"] == "money"
+    waiting = client.get("/threads", headers=vanya["headers"]).json()
+    assert [(row["with"]["short_name"], row["unread"], row["is_mine"]) for row in waiting] == [
+        ("Ира", 1, True)]
+    feed = client.get("/feed", headers=vanya["headers"]).json()
+    assert feed["threads"][0]["last"]["text"] == "мало практики"
+    assert client.get("/threads", headers=ira["headers"]).json() == []
+    mine = client.get(f'/reports/{report["id"]}', headers=vanya["headers"]).json()["reviews"][0]
+    assert mine["can_discuss"] and mine["thread"]["count"] == 1 and mine["thread"]["unread"] == 1
+
+    # Opening the talk marks it read.
+    assert client.post(base + "/read", headers=vanya["headers"]).status_code == 204
+    assert client.get("/threads", headers=vanya["headers"]).json() == []
+
+    # The author objects; a retry of the same request writes one line, not two.
+    operation = str(uuid4())
+    say(vanya, "Там три урока и двенадцать задач.", operation)
+    thread = say(vanya, "Там три урока и двенадцать задач.", operation)
+    assert len(thread["messages"]) == 2 and thread["messages"][1]["is_mine"]
+    assert client.get("/threads", headers=ira["headers"]).json()[0]["unread"] == 1
+    assert client.get("/threads", headers=vanya["headers"]).json() == []
+
+    # The reviewer changes the number: a "change" line, and the comment stays what it was.
+    assert talk(ira)["can_change"]
+    after = scenario["rate"](report, ira, 400)
+    assert after["my_review"] == {"value": 400, "comment": "мало практики"}
+    thread = talk(vanya)
+    change = thread["messages"][2]
+    assert (change["kind"], change["old_value"], change["new_value"]) == ("change", 300, 400)
+    assert thread["value"] == 400
+    assert client.get("/threads", headers=vanya["headers"]).json()[0]["unread"] == 1
+    # Saving the same number with the same words adds nothing.
+    scenario["rate"](report, ira, 400, "мало практики")
+    assert len(talk(ira)["messages"]) == 3
+
+    # Everyone else reads along but cannot write, and has nothing "new".
+    assert not talk(admin)["can_write"]
+    say(admin, "Я тоже скажу", expect=403)
+    seen = client.get(f'/reports/{report["id"]}', headers=admin["headers"]).json()["reviews"][0]
+    assert not seen["can_discuss"] and seen["thread"]["unread"] == 0
+    assert seen["thread"]["count"] == 3
+
+    # After the decision the talk goes on, but the number is closed.
+    scenario["decide"](report, 400)
+    assert not talk(ira)["can_change"]
+    say(ira, "Ок, договорились.")
+    scenario["rate"](report, ira, 500, expect=409)
+    assert say(ira, "", expect=422)
+
+
+def test_a_rating_without_words_can_be_questioned_by_the_author(scenario):
+    client, vanya, ira = scenario["client"], scenario["vanya"], scenario["ira"]
+    report = scenario["publish"]()
+    scenario["rate"](report, ira, 200)
+    base = f'/reports/{report["id"]}/reviews/{ira["id"]}'
+    assert client.get(base + "/thread", headers=vanya["headers"]).json()["messages"] == []
+    assert client.get("/threads", headers=vanya["headers"]).json() == []
+    response = client.post(base + "/messages", headers=vanya["headers"], json={
+        "operation_id": str(uuid4()), "text": "Почему так мало?"})
+    assert response.status_code == 200, response.text
+    waiting = client.get("/threads", headers=ira["headers"]).json()
+    assert waiting[0]["last"]["text"] == "Почему так мало?" and not waiting[0]["is_mine"]
+    # Until you rate, other people's numbers and talks stay hidden.
+    newcomer = scenario["login"]("oleg@gmail.com", name="Олег Бондар")
+    fresh = scenario["publish"](ira, content="Слова, 60 карточек")
+    scenario["rate"](fresh, vanya, 300, "ок")
+    hidden = client.get(f'/reports/{fresh["id"]}/reviews/{vanya["id"]}/thread',
+                        headers=newcomer["headers"])
+    assert hidden.status_code == 403
+
+
 def test_admin_is_rated_in_points_without_money(scenario):
     client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
     report = scenario["publish"](admin, content="Kubernetes\nАвтоскейлинг нод.")
