@@ -378,19 +378,19 @@ def test_streak_skips_days_off_and_breaks_on_a_missed_study_day(scenario):
 
 def test_rating_is_a_share_of_the_maximum(scenario):
     client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
-    # Monday: Ваня 400 of 500, Влад 8 of 10, Ира skips.
-    monday_v = scenario["publish"](vanya)
+    # Monday: Ваня 400 of 500, Ира 500, Влад 8 of 10.
+    monday_v, monday_i = scenario["publish"](vanya), scenario["publish"](ira)
     monday_a = scenario["publish"](admin, content="Kubernetes")
     scenario["rate"](monday_v, ira, 400)
     scenario["decide"](monday_v, 400)
+    scenario["decide"](monday_i, 500)
     scenario["rate"](monday_a, vanya, 7)
     scenario["rate"](monday_a, ira, 9)
     scenario["next_day"]()
-    # Tuesday: Ваня 200, Ира 500; Влад's report has no ratings yet.
-    tuesday_v, tuesday_i = scenario["publish"](vanya), scenario["publish"](ira)
+    # Tuesday: Ваня 200, Ира skips the day; Влад's report has no ratings yet.
+    tuesday_v = scenario["publish"](vanya)
     scenario["publish"](admin, content="Karpenter")
     scenario["decide"](tuesday_v, 200)
-    scenario["decide"](tuesday_i, 500)
     scenario["next_day"]()
     # Wednesday: Ваня's report waits for a decision, so it does not move his percentage yet.
     scenario["publish"](vanya)
@@ -398,7 +398,7 @@ def test_rating_is_a_share_of_the_maximum(scenario):
     rows = {row["user"]["short_name"]: row for row in rating["rows"]}
     assert rows["Ваня"]["percent"] == 60 and rows["Ваня"]["total"] == 600      # (400+200)/1000
     assert rows["Ваня"]["days"] == 3 and rows["Ваня"]["is_me"]
-    assert rows["Ира"]["percent"] == 50 and rows["Ира"]["total"] == 500        # 500 of 2 days
+    assert rows["Ира"]["percent"] == 50 and rows["Ира"]["total"] == 500        # missed Tuesday
     assert rows["Влад"]["percent"] == 80 and rows["Влад"]["avg_score"] == 8.0   # 8/10, 1 rated
     assert rows["Влад"]["total"] is None and rows["Влад"]["scale"] == "score"
     assert [row["user"]["short_name"] for row in rating["rows"]] == ["Влад", "Ваня", "Ира"]
@@ -415,6 +415,17 @@ def test_rating_is_a_share_of_the_maximum(scenario):
     assert month["hero"]["days"] == 1 and month["hero"]["days_possible"] == 3
     everything = client.get("/rating?period=all", headers=admin["headers"]).json()
     assert everything["hero"]["strip"] == [] and everything["hero"]["avg_score"] == 8.0
+    # Nobody is fined for the days before their first report.
+    scenario["next_day"](5)
+    late = scenario["login"]("oleg@gmail.com", name="Олег")
+    fresh = client.get("/rating?period=all", headers=late["headers"]).json()["hero"]
+    assert (fresh["percent"], fresh["days"], fresh["days_possible"]) == (0, 0, 0)
+    started = scenario["publish"](late)
+    scenario["decide"](started, 500)
+    fresh = client.get("/rating?period=all", headers=late["headers"]).json()
+    assert fresh["hero"]["percent"] == 100 and fresh["hero"]["place"] == 1
+    # Ваня: 400 and 200, then two missed study days; Wednesday still waits for a decision.
+    assert {row["user"]["short_name"]: row["percent"] for row in fresh["rows"]}["Ваня"] == 30
     assert client.get("/rating?period=year", headers=admin["headers"]).status_code == 422
 
 

@@ -252,20 +252,24 @@ def load_days(db: Session, group_id: int, start: date | None = None, end: date |
     return days
 
 
-def joined_on(user: User, settings) -> date:
-    return datetime.fromtimestamp(user.created_at, ZoneInfo(settings.group_timezone)).date()
+def first_report_days(db: Session, group_id: int) -> dict[str, date]:
+    return {author: date.fromisoformat(day) for author, day in db.execute(
+        select(Report.author_id, func.min(Report.learning_date))
+        .where(Report.group_id == group_id, Report.status == "published")
+        .group_by(Report.author_id))}
 
 
 def summarize(user: User, days: dict[date, Day], start: date | None, end: date, today: date,
-              settings) -> dict:
+              settings, began: date | None) -> dict:
     """Share of the possible maximum between start and end.
 
     A study day without a report counts as zero. A day whose result is not known yet
     (no decision, no ratings) is left out so the percentage does not dip while it waits.
+    Counting begins with the person's first report ever: nobody is fined for the days
+    before they started.
     """
-    joined = min([joined_on(user, settings), *days]) if days else joined_on(user, settings)
-    first = max(start, joined) if start else joined
     last = min(end, today)
+    first = last + timedelta(days=1) if began is None else max(start, began) if start else began
     scale = scale_of(user)
     earned, counted, reported, possible = 0.0, 0, 0, 0
     total, scores, decided = 0, [], 0
@@ -322,9 +326,9 @@ def strip(days: dict[date, Day], start: date, end: date, daily_max: int) -> list
 
 
 def hero(user: User, days: dict[date, Day], period: str, today: date, settings,
-         place: int, members: int, label: str) -> dict:
+         place: int, members: int, label: str, began: date | None) -> dict:
     start, end = period_bounds(period, today)
-    data = summarize(user, days, start, end, today, settings)
+    data = summarize(user, days, start, end, today, settings, began)
     cells, caption = [], ""
     if period == "week":
         cells = strip(days, start, end, settings.daily_max)
@@ -340,10 +344,13 @@ def ranking(db: Session, group: Group, period: str, today: date) -> list[dict]:
     """Active members ordered by their share of the maximum."""
     start, end = period_bounds(period, today)
     days = load_days(db, group.group_id, start, end)
+    began = first_report_days(db, group.group_id)
     rows = []
     for user in group.active:
-        data = summarize(user, days.get(user.id, {}), start, end, today, group.settings)
-        rows.append({"user": group.brief(user.id), **data, "_days": days.get(user.id, {})})
+        data = summarize(user, days.get(user.id, {}), start, end, today, group.settings,
+                         began.get(user.id))
+        rows.append({"user": group.brief(user.id), **data, "_days": days.get(user.id, {}),
+                     "_began": began.get(user.id)})
     rows.sort(key=lambda row: (-row["percent"], -row["days"], row["user"]["name"]))
     for index, row in enumerate(rows, 1):
         row["place"] = index
@@ -362,8 +369,8 @@ def rating_json(db: Session, group: Group, viewer: User, period: str) -> dict:
     return {
         "period": period, "title": title,
         "hero": hero(viewer, mine["_days"], period, today, settings, mine["place"], len(rows),
-                     label),
-        "rows": [{key: value for key, value in row.items() if key != "_days"}
+                     label, mine["_began"]),
+        "rows": [{key: value for key, value in row.items() if not key.startswith("_")}
                  | {"is_me": row["user"]["id"] == viewer.id} for row in rows],
     }
 
@@ -403,7 +410,8 @@ def profile_json(db: Session, group: Group, viewer: User, target: User) -> dict:
     return {
         "user": group.brief(target.id),
         "hero": hero(target, month_days, "month", today, settings,
-                     row["place"] if row else 0, len(rows), MONTHS[today.month - 1].capitalize()),
+                     row["place"] if row else 0, len(rows), MONTHS[today.month - 1].capitalize(),
+                     min(all_days, default=None)),
         "streak": streak(target, all_days, today),
         "best": best,
         "reports_total": len(all_days),

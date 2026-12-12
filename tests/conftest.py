@@ -1,7 +1,7 @@
 import json
 import os
 import uuid
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -48,12 +48,6 @@ def system(tmp_path, monkeypatch):
                 assert response.status_code == 200, response.text
                 data = response.json()
                 header = {"Authorization": "Bearer " + data["access_token"]}
-                # People join on the calendar the test controls, not on the real date.
-                joined = datetime.combine(clock["today"], time(12), UTC).timestamp()
-                with engine.begin() as connection:
-                    connection.execute(text(
-                        "UPDATE users SET created_at = :at WHERE id = :id AND created_at > :at"
-                    ), {"at": int(joined), "id": data["user"]["id"]})
                 if activate and data["user"]["status"] == "pending":
                     admin = login(ADMIN)
                     done = client.patch("/members/" + data["user"]["id"],
