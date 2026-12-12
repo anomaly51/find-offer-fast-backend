@@ -104,30 +104,29 @@ class Review(Base):
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
 
-class ReviewMessage(Base):
-    """A line in the talk about one rating, between the reviewer and the report's author.
-    The reviewer's comment is its first line; a "change" line records a changed rating."""
-    __tablename__ = "review_messages"
+class ReportMessage(Base):
+    """A line in the chat under a report. The whole group reads and writes it.
+    kind: "text" is a plain message; "rating" is what was said together with a rating
+    (new_value is that rating); "change" records a changed rating; "decision" the final sum."""
+    __tablename__ = "report_messages"
     __table_args__ = (UniqueConstraint("author_id", "operation_id"),
-                      UniqueConstraint("report_id", "reviewer_id", "seq"))
+                      UniqueConstraint("report_id", "seq"))
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), index=True)
-    reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     author_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     operation_id: Mapped[str] = mapped_column(String(36), default=uid)
-    seq: Mapped[int] = mapped_column(Integer)  # order inside the thread, from 1
-    kind: Mapped[str] = mapped_column(String(10), default="text")  # text | change
+    seq: Mapped[int] = mapped_column(Integer)  # order inside the chat, from 1
+    kind: Mapped[str] = mapped_column(String(10), default="text")
     text: Mapped[str] = mapped_column(String(2000), default="")
     old_value: Mapped[int | None] = mapped_column(Integer)
     new_value: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
 
-class ThreadRead(Base):
-    """How far a person has read the talk about one rating."""
-    __tablename__ = "thread_reads"
+class ChatRead(Base):
+    """How far a person has read the chat under a report."""
+    __tablename__ = "chat_reads"
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), primary_key=True)
-    reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
     seq: Mapped[int] = mapped_column(Integer, default=0)
 

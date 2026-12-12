@@ -34,38 +34,48 @@ def test_new_report_reaches_everyone_but_the_author(scenario):
         assert friend.receive_json() == {"type": "refresh"}
 
 
-def test_talk_about_a_rating_reaches_only_its_two_people(scenario):
+def test_chat_under_a_report_reaches_the_whole_group(scenario):
     client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
+    oleg = scenario["login"]("oleg@gmail.com", name="Олег Бондар")
     report = scenario["publish"](vanya)
-    with listen(client, admin) as boss, listen(client, ira) as friend, listen(client, vanya) as me:
+    with listen(client, admin) as boss, listen(client, ira) as friend, \
+            listen(client, vanya) as me, listen(client, oleg) as late:
         scenario["rate"](report, ira, 300, "мало практики")
-        for socket in (boss, friend, me):
+        for socket in (boss, friend, me, late):
             assert socket.receive_json() == {"type": "review", "report_id": report["id"]}
-        # The comment is a message: both people in the talk hear it, the admin does not.
-        for socket in (friend, me):
+        # Words said with a rating: everyone who may see the number hears them.
+        for socket in (boss, friend, me):
             event = socket.receive_json()
-            assert (event["type"], event["text"], event["first"]) == (
-                "message", "мало практики", True)
-            assert event["from"]["short_name"] == "Ира" and event["value"] == 300
-            assert event["reviewer_id"] == ira["id"] and event["title"] == "SQL, JOIN"
-        sent = client.post(f'/reports/{report["id"]}/reviews/{ira["id"]}/messages',
+            assert (event["type"], event["kind"], event["text"], event["new_value"]) == (
+                "message", "rating", "мало практики", 300)
+            assert event["from"]["short_name"] == "Ира" and event["title"] == "SQL, JOIN"
+            assert event["report_author"]["short_name"] == "Ваня"
+        sent = client.post(f'/reports/{report["id"]}/messages',
                            json={"operation_id": "5b0d2f0c-6f1e-4a52-9a43-0d5b7e7a1c11",
                                  "text": "Там двенадцать задач."}, headers=vanya["headers"])
         assert sent.status_code == 200, sent.text
-        for socket in (friend, me):
+        # A plain message reaches the whole group. Олег has not rated yet, so for him it is
+        # the first thing he hears from this chat.
+        for socket in (boss, friend, me, late):
             event = socket.receive_json()
-            assert (event["kind"], event["from"]["short_name"], event["first"]) == (
-                "text", "Ваня", False)
+            assert (event["kind"], event["from"]["short_name"]) == ("text", "Ваня")
         scenario["rate"](report, ira, 400)
-        assert boss.receive_json()["type"] == "review"  # nothing about the talk in between
-        for socket in (friend, me):
+        for socket in (boss, friend, me):
             assert socket.receive_json()["type"] == "review"
             event = socket.receive_json()
             assert (event["kind"], event["old_value"], event["new_value"]) == ("change", 300, 400)
+        assert late.receive_json()["type"] == "review"
         # Reading is told only to the reader's own screens.
-        assert client.post(f'/reports/{report["id"]}/reviews/{ira["id"]}/read',
+        assert client.post(f'/reports/{report["id"]}/read',
                            headers=vanya["headers"]).status_code == 204
         assert me.receive_json() == {"type": "refresh"}
+        scenario["decide"](report, 400, "Хороший день.")
+        assert me.receive_json()["type"] == "decision"
+        final = me.receive_json()
+        assert (final["kind"], final["new_value"], final["text"]) == (
+            "decision", 400, "Хороший день.")
+        assert late.receive_json() == {"type": "refresh"}
+        assert late.receive_json()["kind"] == "decision"
 
 
 def test_waiting_person_hears_about_access_and_admin_about_requests(scenario):

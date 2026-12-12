@@ -39,8 +39,8 @@ from .models import (
     Attachment,
     Decision,
     Report,
+    ReportMessage,
     Review,
-    ReviewMessage,
     ReviewTarget,
     User,
     now,
@@ -49,6 +49,7 @@ from .models import (
 from .realtime import Hub
 from .seed import bootstrap
 from .services import (
+    RATING_KINDS,
     Group,
     add_message,
     attachment_json,
@@ -65,9 +66,8 @@ from .services import (
     report_detail,
     review_queue_query,
     scale_of,
-    thread_json,
     title_of,
-    unread_threads,
+    unread_chats,
 )
 
 logger = logging.getLogger(__name__)
@@ -476,21 +476,23 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         elif body.value > 10:
             raise HTTPException(422, "Оценка — от 0 до 10.")
         item = db.get(Review, (report.id, user.id))
-        first, line = item is None, None
+        line = None
         if item is None:
             item = Review(report_id=report.id, reviewer_id=user.id, value=body.value,
                           comment=body.comment)
             db.add(item)
-            # The comment opens the talk about this rating.
+            # What is said with a rating goes into the report's chat, for everyone to answer.
             if body.comment:
-                line = add_message(db, report.id, user.id, user, body=body.comment)
+                line = add_message(db, report.id, user, kind="rating", body=body.comment,
+                                   new=body.value)
         else:
             note = body.comment if body.comment != item.comment else ""
             if body.value != item.value:
-                line = add_message(db, report.id, user.id, user, kind="change", body=note,
+                line = add_message(db, report.id, user, kind="change", body=note,
                                    old=item.value, new=body.value)
             elif note:
-                line = add_message(db, report.id, user.id, user, body=note)
+                line = add_message(db, report.id, user, kind="rating", body=note,
+                                   new=body.value)
             item.value = body.value
             if body.comment:  # changing the number alone does not erase what was said
                 item.comment = body.comment
@@ -500,69 +502,61 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         group = group_of(db, user)
         events = [(group.active_ids(), {"type": "review", "report_id": report.id})]
         if line is not None:
-            events.append(message_event(group, report, item, line, first=first))
+            events.append(message_event(db, group, report, line))
         emit(*events)
         return report_detail(db, group, report, user)
 
-    # ---- talking about a rating ------------------------------------------------------
+    # ---- the chat under a report -----------------------------------------------------
 
-    def message_event(group: Group, report: Report, item: Review, line: ReviewMessage,
-                      first: bool = False):
-        """For the two people in the talk: enough to show a banner without asking again."""
-        return ([item.reviewer_id, report.author_id], {
-            "type": "message", "report_id": report.id, "reviewer_id": item.reviewer_id,
-            "message_id": line.id, "seq": line.seq, "kind": line.kind, "text": line.text,
-            "old_value": line.old_value, "new_value": line.new_value,
-            "from": group.brief(line.author_id), "value": item.value, "scale": report.scale,
-            "title": title_of(report.text), "report_author_id": report.author_id,
-            "first": first})
+    def message_event(db: Session, group: Group, report: Report, line: ReportMessage):
+        """For everyone who may read the line: enough to show a banner without asking again."""
+        readers = group.active_ids()
+        if line.kind in RATING_KINDS:
+            # Whoever still has to rate does not learn other people's numbers from a banner.
+            rated = set(db.scalars(select(Review.reviewer_id).where(
+                Review.report_id == report.id)))
+            asked = set(db.scalars(select(ReviewTarget.user_id).where(
+                ReviewTarget.report_id == report.id)))
+            readers = [member for member in readers
+                       if member == report.author_id or member in rated
+                       or member not in asked or group.users[member].role == "admin"]
+        return (readers, {
+            "type": "message", "report_id": report.id, "message_id": line.id, "seq": line.seq,
+            "kind": line.kind, "text": line.text, "old_value": line.old_value,
+            "new_value": line.new_value, "from": group.brief(line.author_id),
+            "scale": report.scale, "title": title_of(report.text),
+            "report_author": group.brief(report.author_id)})
 
-    def rating_of(db: Session, report_id: UUID, reviewer_id: UUID, user: User,
-                  lock: bool = False):
+    def published_report(db: Session, report_id: UUID, user: User, lock: bool = False):
         report = get_report(db, str(report_id), user, lock=lock)
-        item = db.get(Review, (report.id, str(reviewer_id)))
-        if report.status != "published" or item is None:
-            raise HTTPException(404, "Оценка не найдена.")
-        return report, item
+        if report.status != "published":
+            raise HTTPException(409, "Отчёт ещё не отправлен.")
+        return report
 
-    @app.get("/threads")
-    def threads(user: User = Depends(active_user), db: Session = Depends(get_db)):
-        return unread_threads(db, group_of(db, user), user)
+    @app.get("/chats")
+    def chats(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        return unread_chats(db, group_of(db, user), user)
 
-    @app.get("/reports/{report_id}/reviews/{reviewer_id}/thread")
-    def read_thread(report_id: UUID, reviewer_id: UUID, user: User = Depends(active_user),
-                    db: Session = Depends(get_db)):
-        report, item = rating_of(db, report_id, reviewer_id, user)
-        data = thread_json(db, group_of(db, user), report, item, user)
-        if data["hidden"]:
-            raise HTTPException(403, "Сначала поставь свою оценку.")
-        return data
-
-    @app.post("/reports/{report_id}/reviews/{reviewer_id}/messages")
-    def write_message(report_id: UUID, reviewer_id: UUID, body: s.MessageInput,
+    @app.post("/reports/{report_id}/messages")
+    def write_message(report_id: UUID, body: s.MessageInput,
                       user: User = Depends(active_user), db: Session = Depends(get_db)):
-        report, item = rating_of(db, report_id, reviewer_id, user, lock=True)
-        if user.id not in (item.reviewer_id, report.author_id):
-            raise HTTPException(
-                403, "Писать здесь могут только автор отчёта и тот, кто поставил оценку.")
+        report = published_report(db, report_id, user, lock=True)
         group = group_of(db, user)
-        sent = db.scalar(select(ReviewMessage.id).where(
-            ReviewMessage.author_id == user.id,
-            ReviewMessage.operation_id == str(body.operation_id)))
+        sent = db.scalar(select(ReportMessage.id).where(
+            ReportMessage.author_id == user.id,
+            ReportMessage.operation_id == str(body.operation_id)))
         if sent is None:  # a retry with the same operation_id writes nothing twice
-            line = add_message(db, report.id, item.reviewer_id, user, body=body.text,
+            line = add_message(db, report.id, user, body=body.text,
                                operation_id=str(body.operation_id))
             commit(db)
-            emit(message_event(group, report, item, line))
-        return thread_json(db, group, report, item, user)
+            emit(message_event(db, group, report, line))
+        return report_detail(db, group, report, user)
 
-    @app.post("/reports/{report_id}/reviews/{reviewer_id}/read", status_code=204)
-    def read_mark(report_id: UUID, reviewer_id: UUID, user: User = Depends(active_user),
+    @app.post("/reports/{report_id}/read", status_code=204)
+    def read_mark(report_id: UUID, user: User = Depends(active_user),
                   db: Session = Depends(get_db)):
-        report, item = rating_of(db, report_id, reviewer_id, user)
-        if user.id in (item.reviewer_id, report.author_id) and mark_read(
-                db, report.id, item.reviewer_id, user.id,
-                last_seq(db, report.id, item.reviewer_id)):
+        report = published_report(db, report_id, user)
+        if mark_read(db, report.id, user.id, last_seq(db, report.id)):
             commit(db)
             hub.publish([user.id], {"type": "refresh"})  # the person's other screens catch up
         return Response(status_code=204)
@@ -587,12 +581,16 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                      "comment": item.comment} for item in reviews]
         db.add(Decision(report_id=report.id, approved_by=user.id, amount=body.amount,
                         reason=body.comment, review_snapshot=snapshot))
+        # The final sum is part of the report's chat too: it can be discussed there.
+        line = add_message(db, report.id, user, kind="decision", body=body.comment,
+                           new=body.amount)
         audit(db, user, "decision_made", report.id, amount=body.amount)
         commit(db)
         emit(([report.author_id], {"type": "decision", "report_id": report.id,
                                    "amount": body.amount}),
              ([member for member in group.active_ids() if member != report.author_id],
-              {"type": "refresh"}))
+              {"type": "refresh"}),
+             message_event(db, group, report, line))
         return report_detail(db, group, report, user)
 
     # ---- live events -----------------------------------------------------------------
