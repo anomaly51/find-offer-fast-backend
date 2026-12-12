@@ -6,18 +6,18 @@ from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from .models import (
     Attachment,
     AuditEvent,
+    ChatRead,
     Decision,
     Report,
+    ReportMessage,
     Review,
-    ReviewMessage,
     ReviewTarget,
-    ThreadRead,
     User,
     uid,
 )
@@ -120,16 +120,26 @@ def title_of(text: str) -> str:
     return line if len(line) <= 80 else line[:79].rstrip() + "…"
 
 
+def preview_of(text: str) -> str:
+    """What follows the title, as a couple of lines for the feed."""
+    lines = [part.strip() for part in text.splitlines() if part.strip()]
+    rest = " ".join(lines[1:])
+    return rest if len(rest) <= 160 else rest[:159].rstrip() + "…"
+
+
 def attachment_json(item: Attachment) -> dict:
     return {"id": item.id, "kind": item.kind, "name": item.name, "size": item.size,
             "content_type": item.content_type, "url": f"/attachments/{item.id}",
             "thumb_url": f"/attachments/{item.id}?thumb=1" if item.thumb else None}
 
 
-# ---- talk about a rating ----------------------------------------------------------------
+# ---- the chat under a report ------------------------------------------------------------
+
+# Lines that give away a rating. Someone who still has to rate does not get them.
+RATING_KINDS = ("rating", "change")
 
 
-def message_json(group: Group, item: ReviewMessage, viewer: User) -> dict:
+def message_json(group: Group, item: ReportMessage, viewer: User) -> dict:
     created = datetime.fromtimestamp(item.created_at, ZoneInfo(group.settings.group_timezone))
     today, day = current_date(group.settings), created.date()
     return {
@@ -142,16 +152,16 @@ def message_json(group: Group, item: ReviewMessage, viewer: User) -> dict:
     }
 
 
-def last_seq(db: Session, report_id: str, reviewer_id: str) -> int:
-    return db.scalar(select(func.max(ReviewMessage.seq)).where(
-        ReviewMessage.report_id == report_id, ReviewMessage.reviewer_id == reviewer_id)) or 0
+def last_seq(db: Session, report_id: str) -> int:
+    return db.scalar(select(func.max(ReportMessage.seq)).where(
+        ReportMessage.report_id == report_id)) or 0
 
 
-def mark_read(db: Session, report_id: str, reviewer_id: str, user_id: str, seq: int) -> bool:
-    """Remembers that the person has read the thread up to this line. True if that is news."""
-    item = db.get(ThreadRead, (report_id, reviewer_id, user_id))
+def mark_read(db: Session, report_id: str, user_id: str, seq: int) -> bool:
+    """Remembers that the person has read the chat up to this line. True if that is news."""
+    item = db.get(ChatRead, (report_id, user_id))
     if item is None:
-        item = ThreadRead(report_id=report_id, reviewer_id=reviewer_id, user_id=user_id, seq=0)
+        item = ChatRead(report_id=report_id, user_id=user_id, seq=0)
         db.add(item)
     if seq <= item.seq:
         return False
@@ -159,100 +169,72 @@ def mark_read(db: Session, report_id: str, reviewer_id: str, user_id: str, seq: 
     return True
 
 
-def add_message(db: Session, report_id: str, reviewer_id: str, author: User, *,
-                kind: str = "text", body: str = "", old: int | None = None,
-                new: int | None = None, operation_id: str | None = None) -> ReviewMessage:
+def add_message(db: Session, report_id: str, author: User, *, kind: str = "text",
+                body: str = "", old: int | None = None, new: int | None = None,
+                operation_id: str | None = None) -> ReportMessage:
     """Appends a line. The caller holds the report's row lock, so numbers never collide."""
-    seq = last_seq(db, report_id, reviewer_id) + 1
-    item = ReviewMessage(report_id=report_id, reviewer_id=reviewer_id, author_id=author.id,
+    seq = last_seq(db, report_id) + 1
+    item = ReportMessage(report_id=report_id, author_id=author.id,
                          operation_id=operation_id or uid(), seq=seq, kind=kind, text=body,
                          old_value=old, new_value=new)
     db.add(item)
-    mark_read(db, report_id, reviewer_id, author.id, seq)  # whoever writes has read the rest
+    mark_read(db, report_id, author.id, seq)  # whoever writes has read the rest
     return item
 
 
-def thread_marks(db: Session, group: Group, authors: dict[str, str], viewer: User) -> dict:
-    """Per rating: how many lines the talk has, how many are new to the viewer, the last one.
-    Only the two people in the talk have "new" lines; everyone else just reads along."""
-    if not authors:
-        return {}
-    read = {(item.report_id, item.reviewer_id): item.seq for item in db.scalars(
-        select(ThreadRead).where(ThreadRead.report_id.in_(authors),
-                                 ThreadRead.user_id == viewer.id))}
-    marks: dict[tuple[str, str], dict] = {}
-    for item in db.scalars(select(ReviewMessage).where(ReviewMessage.report_id.in_(authors))
-                           .order_by(ReviewMessage.seq)):
-        key = (item.report_id, item.reviewer_id)
-        mark = marks.setdefault(key, {"count": 0, "unread": 0, "last": None})
-        mark["count"] += 1
-        inside = viewer.id in (item.reviewer_id, authors[item.report_id])
-        if inside and item.author_id != viewer.id and item.seq > read.get(key, 0):
-            mark["unread"] += 1
-        mark["last"] = item
-    for mark in marks.values():
-        mark["last"] = message_json(group, mark["last"], viewer)
-    return marks
+def chat_lines(db: Session, report_ids: list[str], viewer: User):
+    """All lines of these chats in order, and how far the viewer has read each chat."""
+    if not report_ids:
+        return defaultdict(list), {}
+    lines = defaultdict(list)
+    for item in db.scalars(select(ReportMessage).where(ReportMessage.report_id.in_(report_ids))
+                           .order_by(ReportMessage.report_id, ReportMessage.seq)):
+        lines[item.report_id].append(item)
+    read = {item.report_id: item.seq for item in db.scalars(
+        select(ChatRead).where(ChatRead.report_id.in_(report_ids),
+                               ChatRead.user_id == viewer.id))}
+    return lines, read
 
 
-def thread_json(db: Session, group: Group, report: Report, review: Review, viewer: User) -> dict:
-    card = report_detail(db, group, report, viewer)
-    items = list(db.scalars(
-        select(ReviewMessage).where(ReviewMessage.report_id == report.id,
-                                    ReviewMessage.reviewer_id == review.reviewer_id)
-        .order_by(ReviewMessage.seq)))
-    read = db.get(ThreadRead, (report.id, review.reviewer_id, viewer.id))
-    inside = viewer.id in (review.reviewer_id, report.author_id)
-    return {
-        "report": {key: card[key] for key in ("id", "author", "is_mine", "title", "date", "when",
-                                              "scale", "state", "final_amount")},
-        "reviewer": group.brief(review.reviewer_id), "author": group.brief(report.author_id),
-        "value": review.value, "scale": report.scale,
-        "is_reviewer": viewer.id == review.reviewer_id,
-        "is_author": viewer.id == report.author_id,
-        "can_write": inside,
-        # The rating can be changed until the admin has decided the day.
-        "can_change": viewer.id == review.reviewer_id and card["can_review"],
-        "hidden": card["reviews_hidden"],
-        "daily_max": group.settings.daily_max, "amount_step": group.settings.amount_step,
-        "read_seq": read.seq if read else 0,
-        "messages": [message_json(group, item, viewer) for item in items],
+def chat_json(group: Group, items: list[ReportMessage], read_seq: int, hidden: bool,
+              viewer: User, full: bool) -> dict:
+    """The chat as one person sees it. `full` adds the lines themselves."""
+    shown = [item for item in items if not (hidden and item.kind in RATING_KINDS)]
+    fresh = [item for item in shown if item.author_id != viewer.id and item.seq > read_seq]
+    data = {
+        # A changed rating or a decision without words is an event, not a message.
+        "count": sum(1 for item in shown if item.text),
+        "unread": len(fresh),
+        "last": message_json(group, shown[-1], viewer) if shown else None,
     }
-
-
-def unread_threads(db: Session, group: Group, viewer: User) -> list[dict]:
-    """Talks where the other person wrote something the viewer has not opened yet."""
-    rows = db.execute(
-        select(ReviewMessage, Report)
-        .join(Report, Report.id == ReviewMessage.report_id)
-        .outerjoin(ThreadRead, and_(ThreadRead.report_id == ReviewMessage.report_id,
-                                    ThreadRead.reviewer_id == ReviewMessage.reviewer_id,
-                                    ThreadRead.user_id == viewer.id))
-        .where(Report.group_id == viewer.group_id, Report.status == "published",
-               ReviewMessage.author_id != viewer.id,
-               or_(ReviewMessage.reviewer_id == viewer.id, Report.author_id == viewer.id),
-               ReviewMessage.seq > func.coalesce(ThreadRead.seq, 0))
-        .order_by(ReviewMessage.created_at, ReviewMessage.seq)).all()
-    threads: dict[tuple[str, str], dict] = {}
-    for item, report in rows:
-        entry = threads.setdefault((report.id, item.reviewer_id),
-                                   {"report": report, "unread": 0, "last": item})
-        entry["unread"] += 1
-        entry["last"] = item
-    result = []
-    for (report_id, reviewer_id), entry in threads.items():
-        report, review = entry["report"], db.get(Review, (report_id, reviewer_id))
-        if review is None or reviewer_id not in group.users:
-            continue
-        other = reviewer_id if report.author_id == viewer.id else report.author_id
-        result.append({
-            "report_id": report_id, "reviewer_id": reviewer_id, "with": group.brief(other),
-            "title": title_of(report.text), "is_mine": report.author_id == viewer.id,
-            "value": review.value, "scale": report.scale, "unread": entry["unread"],
-            "last": message_json(group, entry["last"], viewer),
+    if full:
+        data.update({
+            "can_write": True, "read_seq": read_seq,
+            # Words said with ratings stay out of sight until the viewer has rated.
+            "hidden": len(items) - len(shown),
+            "messages": [message_json(group, item, viewer) for item in shown],
         })
-    result.sort(key=lambda row: -row["last"]["created_at"])
-    return result
+    return data
+
+
+def unread_chats(db: Session, group: Group, viewer: User) -> list[dict]:
+    """Reports under which someone wrote something the viewer has not seen yet."""
+    reports = list(db.scalars(
+        select(Report).where(
+            Report.group_id == viewer.group_id, Report.status == "published",
+            Report.id.in_(
+                select(ReportMessage.report_id)
+                .outerjoin(ChatRead, and_(ChatRead.report_id == ReportMessage.report_id,
+                                          ChatRead.user_id == viewer.id))
+                .where(ReportMessage.author_id != viewer.id,
+                       ReportMessage.seq > func.coalesce(ChatRead.seq, 0))))))
+    rows = [{
+        "report_id": card["id"], "author": card["author"], "is_mine": card["is_mine"],
+        "title": card["title"], "scale": card["scale"], "unread": card["chat"]["unread"],
+        "last": card["chat"]["last"],
+    } for card in report_cards(db, group, reports, viewer) if card["chat"]["unread"]]
+    rows.sort(key=lambda row: -row["last"]["created_at"])
+    return rows
 
 
 def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
@@ -274,13 +256,11 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
     for target in db.scalars(select(ReviewTarget).where(ReviewTarget.report_id.in_(ids))):
         targets[target.report_id].add(target.user_id)
     attachments = defaultdict(list)
-    marks = {}
     if detail:
         for item in db.scalars(select(Attachment).where(Attachment.report_id.in_(ids))
                                .order_by(Attachment.position, Attachment.id)):
             attachments[item.report_id].append(item)
-        marks = thread_marks(db, group, {report.id: report.author_id for report in reports},
-                             viewer)
+    lines, read = chat_lines(db, ids, viewer)
     zone = ZoneInfo(group.settings.group_timezone)
     today = current_date(group.settings)
     result = []
@@ -311,6 +291,7 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
         card = {
             "id": report.id, "author": group.brief(report.author_id),
             "is_mine": report.author_id == viewer.id, "title": title_of(report.text),
+            "preview": preview_of(report.text),
             "date": report.learning_date, "published_at": report.published_at,
             "time": f"{published:%H:%M}" if published else None, "when": when,
             "minutes": report.minutes, "scale": report.scale, "state": state,
@@ -323,6 +304,8 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
             else None,
             "avg_amount": half_up(average) if report.scale == "money" and mine and not hidden
             else None,
+            "chat": chat_json(group, lines[report.id], read.get(report.id, 0), hidden, viewer,
+                              full=detail),
         }
         if detail:
             card.update({
@@ -331,10 +314,6 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
                 "reviews": [] if hidden else [{
                     "reviewer": group.brief(review.reviewer_id), "value": review.value,
                     "comment": review.comment, "is_mine": review.reviewer_id == viewer.id,
-                    # The talk about this rating: its author and the reviewer write, all read.
-                    "can_discuss": viewer.id in (review.reviewer_id, report.author_id),
-                    "thread": marks.get((report.id, review.reviewer_id),
-                                        {"count": 0, "unread": 0, "last": None}),
                 } for review in mine],
                 "reviews_hidden": hidden,
                 "decision": None if decision is None else {
@@ -343,6 +322,7 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
                     "created_at": decision.created_at,
                 },
             })
+            card["chat"]["can_write"] = report.status == "published"
         result.append(card)
     return result
 
@@ -594,7 +574,7 @@ def feed_json(db: Session, group: Group, viewer: User) -> dict:
                   "deadline": "23:59", "study_day": today.weekday() in viewer.weekdays,
                   "my_report": cards[mine.id] if mine else None},
         "streak": streak(viewer, own_days, today),
-        "threads": unread_threads(db, group, viewer),
+        "chats": unread_chats(db, group, viewer),
         "to_review": [cards[report.id] for report in queue],
         "sections": sections,
     }

@@ -5,12 +5,12 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from .models import (
+    ChatRead,
     Decision,
     Report,
+    ReportMessage,
     Review,
-    ReviewMessage,
     ReviewTarget,
-    ThreadRead,
     User,
     now,
     uid,
@@ -49,7 +49,7 @@ def seed_demo(db: Session, settings):
     active = [people[key] for key in ("admin", "ira", "vanya", "oleg")]
 
     def report(author, days_ago, clock, body, minutes, ratings, final=None, comment="",
-               fresh=False):
+               fresh=False, chat=()):
         day = today - timedelta(days=days_ago)
         hour, minute = clock
         published = int(datetime.combine(day, time(hour, minute), zone).timestamp())
@@ -62,19 +62,29 @@ def seed_demo(db: Session, settings):
         for member in active:
             if member is not people[author]:
                 db.add(ReviewTarget(report_id=item.id, user_id=member.id))
-        for reviewer, (value, note) in ratings.items():
+        seq = 0
+
+        def say(person, at, kind, body="", value=None):
+            nonlocal seq
+            seq += 1
+            db.add(ReportMessage(report_id=item.id, author_id=people[person].id, seq=seq,
+                                 kind=kind, text=body, new_value=value,
+                                 created_at=min(at, now() - 60 + seq)))
+
+        for index, (reviewer, (value, note)) in enumerate(ratings.items()):
             db.add(Review(report_id=item.id, reviewer_id=people[reviewer].id, value=value,
                           comment=note, updated_at=published + 600))
-            if note:  # a comment is the first line of the talk about the rating
-                db.add(ReviewMessage(report_id=item.id, reviewer_id=people[reviewer].id,
-                                     author_id=people[reviewer].id, seq=1, text=note,
-                                     created_at=min(published + 600, now() - 60)))
-                if not fresh:  # old talks are read; today's wait for an answer
-                    db.add(ThreadRead(report_id=item.id, reviewer_id=people[reviewer].id,
-                                      user_id=people[author].id, seq=1))
+            if note:  # what is said with a rating is a line in the report's chat
+                say(reviewer, published + 600 + index, "rating", note, value)
+        for person, body in chat:
+            say(person, published + 1500 + seq, "text", body)
         if final is not None:
             db.add(Decision(report_id=item.id, approved_by=people["admin"].id, amount=final,
                             reason=comment, review_snapshot=[], created_at=published + 3600))
+            say("admin", published + 3600, "decision", comment, final)
+        if seq and not fresh:  # old chats are read; today's wait for an answer
+            for member in active:
+                db.add(ChatRead(report_id=item.id, user_id=member.id, seq=seq))
 
     ira_topics = ["English B2, unit {n}\nРазобрала грамматику и сделала упражнения.",
                   "Слова, 60 карточек\nПовторила и добавила новые по теме работы.",
@@ -115,7 +125,7 @@ def seed_demo(db: Session, settings):
     report("oleg", 0, (18, 2), "Docker, сети\nBridge, host и overlay. Поднял два контейнера "
            "в одной сети и связал их по имени.", 60,
            {"ira": (300, ""), "admin": (200, "Мало практики: покажи compose-файл.")},
-           fresh=True)
+           fresh=True, chat=[("ira", "А мне понравилось: сети — тема непростая.")])
     report("admin", 0, (16, 40), "Kubernetes\nРазобрал автоскейлинг нод в Kubernetes: Cluster "
            "Autoscaler и Karpenter. Поднял тестовый кластер, записал конспект.", 180,
            {"ira": (8, ""), "oleg": (9, "")})
