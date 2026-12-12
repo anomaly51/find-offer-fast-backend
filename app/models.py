@@ -56,35 +56,6 @@ class AuthChallenge(Base):
     expires_at: Mapped[int] = mapped_column(BigInteger)
 
 
-class Plan(Base):
-    __tablename__ = "plans"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    group_id: Mapped[int] = mapped_column(default=1, index=True)
-    title: Mapped[str] = mapped_column(String(120))
-    direction: Mapped[str] = mapped_column(String(80))
-    goal: Mapped[str] = mapped_column(Text, default="")
-    start_date: Mapped[str] = mapped_column(String(10))
-    end_date: Mapped[str] = mapped_column(String(10))
-    created_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
-
-
-class Assignment(Base):
-    __tablename__ = "assignments"
-    plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id"), primary_key=True)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
-
-
-class Task(Base):
-    __tablename__ = "tasks"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id"), index=True)
-    title: Mapped[str] = mapped_column(String(200))
-    description: Mapped[str] = mapped_column(Text, default="")
-    month: Mapped[int] = mapped_column(Integer, default=1)
-    due_date: Mapped[str | None] = mapped_column(String(10))
-
-
 class Report(Base):
     __tablename__ = "reports"
     __table_args__ = (UniqueConstraint("author_id", "operation_id"),)
@@ -92,22 +63,29 @@ class Report(Base):
     group_id: Mapped[int] = mapped_column(default=1, index=True)
     author_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     operation_id: Mapped[str] = mapped_column(String(36))
-    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id"))
-    learning_date: Mapped[str] = mapped_column(String(10))
+    learning_date: Mapped[str] = mapped_column(String(10), index=True)
     text: Mapped[str] = mapped_column(Text)
     minutes: Mapped[int | None] = mapped_column(Integer)
+    # "money": friends are paid 0..daily_max per day; "score": the admin gets 0..10 points.
+    scale: Mapped[str] = mapped_column(String(10), default="money", server_default="money")
     status: Mapped[str] = mapped_column(String(20), default="draft")
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
     published_at: Mapped[int | None] = mapped_column(BigInteger)
 
 
-class Photo(Base):
-    __tablename__ = "photos"
-    __table_args__ = (UniqueConstraint("report_id", "digest"),)
+class Attachment(Base):
+    __tablename__ = "attachments"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))  # image | file
+    name: Mapped[str] = mapped_column(String(200))
+    content_type: Mapped[str] = mapped_column(String(120))
+    size: Mapped[int] = mapped_column(Integer)
     digest: Mapped[str] = mapped_column(String(64))
     filename: Mapped[str] = mapped_column(String(80))
+    thumb: Mapped[str | None] = mapped_column(String(80))
+    position: Mapped[int] = mapped_column(Integer, default=0)  # order the author attached them
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
 
 class ReviewTarget(Base):
@@ -120,7 +98,8 @@ class Review(Base):
     __tablename__ = "reviews"
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), primary_key=True)
     reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
-    amount_minor: Mapped[int] = mapped_column(Integer)
+    # Hryvnias for "money" reports, points 0..10 for "score" reports.
+    value: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     comment: Mapped[str] = mapped_column(String(1000), default="")
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
@@ -129,21 +108,11 @@ class Decision(Base):
     __tablename__ = "decisions"
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), primary_key=True)
     approved_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    amount_minor: Mapped[int] = mapped_column(Integer)
+    amount: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # hryvnias
     reason: Mapped[str] = mapped_column(String(1000), default="")
     review_snapshot: Mapped[list] = mapped_column(JSON)
     self_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
-
-
-class Transfer(Base):
-    __tablename__ = "transfers"
-    report_id: Mapped[str] = mapped_column(ForeignKey("decisions.report_id"), primary_key=True)
-    amount_minor: Mapped[int] = mapped_column(Integer)
-    sent_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
-    sent_at: Mapped[int] = mapped_column(BigInteger)
-    received_at: Mapped[int | None] = mapped_column(BigInteger)
-    disputed: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class AuditEvent(Base):

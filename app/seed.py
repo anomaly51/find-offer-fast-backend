@@ -1,81 +1,101 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from .models import (
-    Assignment,
-    Decision,
-    Plan,
-    Report,
-    Review,
-    ReviewTarget,
-    Task,
-    Transfer,
-    User,
-    now,
-)
+from .models import Decision, Report, Review, ReviewTarget, User, now, uid
+from .services import current_date
 
 
 def bootstrap(engine, settings):
     with Session(engine) as db:
         db.execute(text("SELECT pg_advisory_xact_lock(77002841)"))
-        if db.scalar(select(User).where(User.email == settings.admin_email)) is None:
-            db.add(User(email=settings.admin_email, name="Administrator", role="admin", status="active"))
-        db.commit()
         if settings.demo_mode:
-            seed_demo(db)
+            seed_demo(db, settings)
+        elif db.scalar(select(User).where(User.email == settings.admin_email)) is None:
+            db.add(User(email=settings.admin_email, name="Влад", role="admin", status="active"))
+        db.commit()
 
 
-def seed_demo(db: Session):
+def seed_demo(db: Session, settings):
+    """A lived-in group for trying the app without Google accounts: two weeks of reports."""
     if db.scalar(select(User).where(User.email == "admin@demo.invalid")) is not None:
         return
-    admin = User(email="admin@demo.invalid", name="Demo administrator", role="admin", status="active")
-    anya = User(email="anya@demo.invalid", name="Anya", status="active")
-    ilya = User(email="ilya@demo.invalid", name="Ilya", status="active")
-    db.add_all([admin, anya, ilya])
+    zone = ZoneInfo(settings.group_timezone)
+    today = current_date(settings)
+    joined = int(datetime.combine(today - timedelta(days=40), time(12), zone).timestamp())
+    people = {
+        "admin": User(email="admin@demo.invalid", name="Влад", role="admin", status="active"),
+        "ira": User(email="ira@demo.invalid", name="Ира Мельник", status="active"),
+        "vanya": User(email="vanya@demo.invalid", name="Ваня Петренко", status="active"),
+        "oleg": User(email="oleg@demo.invalid", name="Олег Бондар", status="active"),
+        "max": User(email="max@demo.invalid", name="Макс Коваль", status="pending"),
+    }
+    for index, user in enumerate(people.values()):
+        user.created_at = joined + index
+    db.add_all(people.values())
     db.flush()
-    today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
-    start = today.replace(day=1)
-    end = (start.replace(year=start.year + 1) - timedelta(days=1))
-    backend = Plan(title="Backend in a year", direction="Backend", goal="Prepare for a junior backend role",
-                   start_date=str(start), end_date=str(end), created_by=admin.id)
-    devops = Plan(title="DevOps in a year", direction="DevOps", goal="Deploy services independently",
-                  start_date=str(start), end_date=str(end), created_by=admin.id)
-    db.add_all([backend, devops])
-    db.flush()
-    backend_topics = ["Coroutines", "PostgreSQL", "HTTP and APIs", "FastAPI", "Testing", "Authentication",
-                      "Queues", "Caching", "Docker", "Observability", "Project", "Interview preparation"]
-    devops_topics = ["Docker Compose", "Linux", "Networking", "CI/CD", "Ansible", "Terraform",
-                     "Kubernetes", "Monitoring", "Logging", "Security", "Project", "Interview preparation"]
-    created_tasks = {}
-    for plan, topics, members in [(backend, backend_topics, [admin]), (devops, devops_topics, [anya, ilya])]:
-        for member in members:
-            db.add(Assignment(plan_id=plan.id, user_id=member.id))
-        for index, title in enumerate(topics, 1):
-            task = Task(plan_id=plan.id, title=title, month=index,
-                        description="Study the topic and share your results in a report.",
-                        due_date=str(today) if index == 1 else None)
-            db.add(task)
-            db.flush()
-            created_tasks[(plan.direction, index)] = task
-    report = Report(author_id=anya.id, operation_id="00000000-0000-0000-0000-000000000001",
-                    task_id=created_tasks[("DevOps", 1)].id, learning_date=str(today),
-                    text="Set up the application, PostgreSQL and nginx. Verified startup.",
-                    status="published", published_at=now())
-    own = Report(author_id=admin.id, operation_id="00000000-0000-0000-0000-000000000002",
-                 task_id=created_tasks[("Backend", 1)].id, learning_date=str(today - timedelta(days=1)),
-                 text="Built a REST API and tested error handling.", status="published", published_at=now()-86400)
-    db.add_all([report, own])
-    db.flush()
-    for target in [admin, ilya]:
-        db.add(ReviewTarget(report_id=report.id, user_id=target.id))
-    for target in [anya, ilya]:
-        db.add(ReviewTarget(report_id=own.id, user_id=target.id))
-    db.add(Review(report_id=report.id, reviewer_id=ilya.id, amount_minor=30000))
-    db.add(Decision(report_id=own.id, approved_by=admin.id, amount_minor=40000,
-                    reason="Independent work", review_snapshot=[], self_approved=True))
-    db.flush()
-    db.add(Transfer(report_id=own.id, amount_minor=40000, sent_by=admin.id, sent_at=now()))
-    db.commit()
+    active = [people[key] for key in ("admin", "ira", "vanya", "oleg")]
+
+    def report(author, days_ago, clock, body, minutes, ratings, final=None, comment=""):
+        day = today - timedelta(days=days_ago)
+        hour, minute = clock
+        published = int(datetime.combine(day, time(hour, minute), zone).timestamp())
+        published = min(published, now() - 120)  # nothing is published in the future
+        item = Report(author_id=people[author].id, operation_id=uid(), learning_date=str(day),
+                      text=body, minutes=minutes, status="published", published_at=published,
+                      scale="score" if author == "admin" else "money", created_at=published)
+        db.add(item)
+        db.flush()
+        for member in active:
+            if member is not people[author]:
+                db.add(ReviewTarget(report_id=item.id, user_id=member.id))
+        for reviewer, (value, note) in ratings.items():
+            db.add(Review(report_id=item.id, reviewer_id=people[reviewer].id, value=value,
+                          comment=note, updated_at=published + 600))
+        if final is not None:
+            db.add(Decision(report_id=item.id, approved_by=people["admin"].id, amount=final,
+                            reason=comment, review_snapshot=[], created_at=published + 3600))
+
+    ira_topics = ["English B2, unit {n}\nРазобрала грамматику и сделала упражнения.",
+                  "Слова, 60 карточек\nПовторила и добавила новые по теме работы.",
+                  "Аудирование, 2 лекции\nКонспект и список незнакомых слов."]
+    vanya_topics = ["SQL, JOIN\nПрошёл 3 урока: JOIN, GROUP BY, оконные функции. Решил 12 задач.",
+                    "SQL, индексы\nРазобрал планы запросов и когда индекс не помогает.",
+                    "Python, asyncio\nПереписал парсер на корутины, замерил время."]
+    # Skipped days are counted in study days, so the picture is the same on any weekday.
+    study = [n for n in range(1, 13) if (today - timedelta(days=n)).weekday() < 5]
+    vanya_missed, admin_missed = {study[3], study[6]}, {study[2], study[7]}
+    for days_ago in range(1, 13):
+        weekday = (today - timedelta(days=days_ago)).weekday()
+        if weekday < 5 or days_ago % 3 == 0:
+            amount = 500 if days_ago % 4 == 1 else 400
+            report("ira", days_ago, (20, 15), ira_topics[days_ago % 3].format(n=13 - days_ago),
+                   120, {"admin": (amount, ""), "vanya": (amount, "красавчик" if amount == 500
+                                                              else ""),
+                         "oleg": (max(amount - 100, 0), "")}, amount)
+        if weekday < 5 and days_ago not in vanya_missed:
+            amount = 400 if days_ago % 2 else 300
+            report("vanya", days_ago, (21, 40), vanya_topics[days_ago % 3], 120,
+                   {"admin": (amount, ""), "oleg": (300, "мало практики"),
+                    "ira": (min(amount + 100, 500), "красавчик")}, amount,
+                   "Хороший день, но добавь практики на своих данных."
+                   if days_ago == study[0] else "")
+        if days_ago in (2, 6, 9):
+            report("oleg", days_ago, (18, 2),
+                   "Docker, образы\nСобрал образ и уменьшил его в 4 раза.", 60, {"admin": (300, ""), "ira": (350, ""), "vanya": (300, "")},
+                   300 if days_ago != 9 else 350)
+        if weekday < 5 and days_ago not in admin_missed:
+            score = 7 + days_ago % 3
+            report("admin", days_ago, (16, 40),
+                   "Kubernetes\nРазобрал автоскейлинг нод: Cluster Autoscaler и Karpenter.", 180,
+                   {"ira": (score, ""), "vanya": (min(score + 1, 10), ""), "oleg": (score, "")})
+    # Today: two friends are waiting for ratings, Vanya has not reported yet.
+    report("ira", 0, (20, 15), "English B2, unit 13\nPresent Perfect Continuous, 40 упражнений "
+           "и эссе на 200 слов.", 120, {"oleg": (400, "")})
+    report("oleg", 0, (18, 2), "Docker, сети\nBridge, host и overlay. Поднял два контейнера "
+           "в одной сети и связал их по имени.", 60, {"ira": (300, ""), "admin": (200, "")})
+    report("admin", 0, (16, 40), "Kubernetes\nРазобрал автоскейлинг нод в Kubernetes: Cluster "
+           "Autoscaler и Karpenter. Поднял тестовый кластер, записал конспект.", 180,
+           {"ira": (8, ""), "oleg": (9, "")})

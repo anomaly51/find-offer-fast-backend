@@ -1,23 +1,42 @@
+"""Read models and shared rules. Money is whole hryvnias; dates follow the group calendar."""
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import (
-    Assignment,
-    AuditEvent,
-    Decision,
-    Notification,
-    Photo,
-    Plan,
-    Report,
-    Review,
-    ReviewTarget,
-    Task,
-    Transfer,
-    User,
-)
+from .models import Attachment, AuditEvent, Decision, Report, Review, ReviewTarget, User
+
+MONTHS_GENITIVE = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+                   "сентября", "октября", "ноября", "декабря"]
+MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
+          "сентябрь", "октябрь", "ноябрь", "декабрь"]
+MONTHS_IN = ["январе", "феврале", "марте", "апреле", "мае", "июне", "июле", "августе",
+             "сентябре", "октябре", "ноябре", "декабре"]
+
+
+def current_date(settings) -> date:
+    return datetime.now(ZoneInfo(settings.group_timezone)).date()
+
+
+def day_month(day: date) -> str:
+    return f"{day.day} {MONTHS_GENITIVE[day.month - 1]}"
+
+
+def day_range(start: date, end: date) -> str:
+    if start.month == end.month:
+        return f"{start.day}–{end.day} {MONTHS_GENITIVE[end.month - 1]}"
+    return f"{day_month(start)} – {day_month(end)}"
+
+
+def half_up(value, digits=0):
+    quantum = Decimal(1).scaleb(-digits)
+    result = Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
+    return int(result) if digits == 0 else float(result)
 
 
 def audit(db: Session, actor: User, action: str, object_id: str, **data):
@@ -25,12 +44,54 @@ def audit(db: Session, actor: User, action: str, object_id: str, **data):
                       object_id=object_id, data=data))
 
 
-def notify(db: Session, user_id: str, report_id: str, kind: str):
-    key = f"{kind}:{report_id}"
-    if db.scalar(select(Notification).where(
-        Notification.user_id == user_id, Notification.event_key == key
-    )) is None:
-        db.add(Notification(user_id=user_id, report_id=report_id, kind=kind, event_key=key))
+def scale_of(user: User) -> str:
+    # The admin pays the others, so his own days are rated in points instead of money.
+    return "score" if user.role == "admin" else "money"
+
+
+class Group:
+    """Everyone in the group, loaded once per request (the group is a handful of friends)."""
+
+    def __init__(self, db: Session, group_id: int, settings):
+        self.settings = settings
+        self.group_id = group_id
+        self.users = {user.id: user for user in db.scalars(
+            select(User).where(User.group_id == group_id).order_by(User.created_at, User.id)
+        )}
+        letters = Counter(self._letters(user.name, 1) for user in self.users.values()
+                          if user.status == "active")
+        # "В" for Ваня and "Вл" for Влад: a second letter only where the first one collides.
+        self._initials = {
+            user.id: self._letters(user.name, 2 if letters[self._letters(user.name, 1)] > 1 else 1)
+            for user in self.users.values()
+        }
+
+    @staticmethod
+    def _letters(name: str, count: int) -> str:
+        word = (name.strip().split() or ["?"])[0]
+        return word[:count].capitalize()
+
+    @property
+    def active(self) -> list[User]:
+        return [user for user in self.users.values() if user.status == "active"]
+
+    def active_ids(self, role: str | None = None) -> list[str]:
+        return [user.id for user in self.active if role is None or user.role == role]
+
+    def brief(self, user_id: str) -> dict:
+        user = self.users[user_id]
+        return {"id": user.id, "name": user.name,
+                "short_name": (user.name.strip().split() or [user.name])[0],
+                "initials": self._initials[user.id], "role": user.role}
+
+    def full(self, user: User) -> dict:
+        return {
+            **self.brief(user.id), "email": user.email, "status": user.status,
+            "scale": scale_of(user), "daily_max": self.settings.daily_max,
+            "amount_step": self.settings.amount_step,
+            "reminder_time": user.reminder_time, "weekdays": user.weekdays,
+            "timezone": user.timezone,
+        }
 
 
 def get_report(db: Session, report_id: str, user: User, lock: bool = False) -> Report:
@@ -39,84 +100,402 @@ def get_report(db: Session, report_id: str, user: User, lock: bool = False) -> R
         query = query.with_for_update()
     report = db.scalar(query)
     if report is None or (report.status != "published" and report.author_id != user.id):
-        raise HTTPException(404, "Report not found.")
+        raise HTTPException(404, "Отчёт не найден.")
     return report
 
 
-def get_plan(db: Session, plan_id: str, user: User) -> Plan:
-    plan = db.get(Plan, plan_id)
-    if plan is None or plan.group_id != user.group_id:
-        raise HTTPException(404, "Plan not found.")
-    if user.role != "admin" and db.get(Assignment, (plan_id, user.id)) is None:
-        raise HTTPException(404, "Plan not found.")
-    return plan
+def title_of(text: str) -> str:
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "Отчёт")
+    return line if len(line) <= 80 else line[:79].rstrip() + "…"
 
 
-def plan_json(db: Session, plan: Plan, user: User) -> dict:
-    completed = set(db.scalars(select(Report.task_id).where(
-        Report.author_id == user.id, Report.status == "published"
-    )))
-    tasks = db.scalars(select(Task).where(Task.plan_id == plan.id).order_by(
-        Task.month, Task.due_date, Task.id
-    )).all()
+def attachment_json(item: Attachment) -> dict:
+    return {"id": item.id, "kind": item.kind, "name": item.name, "size": item.size,
+            "content_type": item.content_type, "url": f"/attachments/{item.id}",
+            "thumb_url": f"/attachments/{item.id}?thumb=1" if item.thumb else None}
+
+
+def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
+                 detail: bool = False) -> list[dict]:
+    """One query per table for the whole list instead of one per report."""
+    if not reports:
+        return []
+    ids = [report.id for report in reports]
+    reviews = defaultdict(list)
+    for review in db.scalars(select(Review).where(Review.report_id.in_(ids))):
+        reviews[review.report_id].append(review)
+    for items in reviews.values():
+        # The admin's rating first, then the others in the order they arrived.
+        items.sort(key=lambda item: (group.users[item.reviewer_id].role != "admin",
+                                     item.updated_at, group.users[item.reviewer_id].name))
+    decisions = {item.report_id: item for item in db.scalars(
+        select(Decision).where(Decision.report_id.in_(ids)))}
+    targets = defaultdict(set)
+    for target in db.scalars(select(ReviewTarget).where(ReviewTarget.report_id.in_(ids))):
+        targets[target.report_id].add(target.user_id)
+    attachments = defaultdict(list)
+    if detail:
+        for item in db.scalars(select(Attachment).where(Attachment.report_id.in_(ids))
+                               .order_by(Attachment.position, Attachment.id)):
+            attachments[item.report_id].append(item)
+    zone = ZoneInfo(group.settings.group_timezone)
+    today = current_date(group.settings)
+    result = []
+    for report in reports:
+        mine = reviews[report.id]
+        voters = {review.reviewer_id for review in mine}
+        expected = sum(1 for user_id in targets[report.id]
+                       if user_id in voters or group.users[user_id].status == "active")
+        decision = decisions.get(report.id)
+        my_review = next((review for review in mine if review.reviewer_id == viewer.id), None)
+        can_review = (report.status == "published" and viewer.id in targets[report.id]
+                      and viewer.id != report.author_id and decision is None)
+        # Until you rate, other people's numbers stay hidden so they do not anchor yours.
+        hidden = can_review and my_review is None and viewer.role != "admin"
+        average = sum(review.value for review in mine) / len(mine) if mine else None
+        if report.scale == "money":
+            state = "decided" if decision else "reviewing"
+        else:
+            state = "scored" if mine and len(mine) >= expected else "reviewing"
+        published = (datetime.fromtimestamp(report.published_at, zone)
+                     if report.published_at else None)
+        when = ""
+        if published:
+            day = date.fromisoformat(report.learning_date)
+            prefix = ("сегодня" if day == today else "вчера" if day == today - timedelta(days=1)
+                      else day_month(day))
+            when = f"{prefix}, {published:%H:%M}"
+        card = {
+            "id": report.id, "author": group.brief(report.author_id),
+            "is_mine": report.author_id == viewer.id, "title": title_of(report.text),
+            "date": report.learning_date, "published_at": report.published_at,
+            "time": f"{published:%H:%M}" if published else None, "when": when,
+            "minutes": report.minutes, "scale": report.scale, "state": state,
+            "reviews_count": len(mine), "reviews_expected": expected,
+            "my_review": None if my_review is None else {
+                "value": my_review.value, "comment": my_review.comment},
+            "can_review": can_review,
+            "final_amount": decision.amount if decision else None,
+            "avg_score": half_up(average, 1) if report.scale == "score" and mine and not hidden
+            else None,
+            "avg_amount": half_up(average) if report.scale == "money" and mine and not hidden
+            else None,
+        }
+        if detail:
+            card.update({
+                "status": report.status, "text": report.text,
+                "attachments": [attachment_json(item) for item in attachments[report.id]],
+                "reviews": [] if hidden else [{
+                    "reviewer": group.brief(review.reviewer_id), "value": review.value,
+                    "comment": review.comment, "is_mine": review.reviewer_id == viewer.id,
+                } for review in mine],
+                "reviews_hidden": hidden,
+                "decision": None if decision is None else {
+                    "amount": decision.amount, "comment": decision.reason,
+                    "decided_by": group.brief(decision.approved_by),
+                    "created_at": decision.created_at,
+                },
+            })
+        result.append(card)
+    return result
+
+
+def report_detail(db: Session, group: Group, report: Report, viewer: User) -> dict:
+    return report_cards(db, group, [report], viewer, detail=True)[0]
+
+
+# ---- rating -----------------------------------------------------------------------------
+
+
+@dataclass
+class Day:
+    """One published report as the rating sees it."""
+    scale: str
+    amount: int | None      # final amount, money reports with a decision
+    average: float | None   # mean of the group's ratings
+    reviews: int
+
+    def share(self, daily_max: int) -> float | None:
+        """Part of the maximum earned that day; None while the result is not known yet."""
+        if self.scale == "money":
+            return None if self.amount is None else min(1.0, self.amount / daily_max)
+        return None if not self.reviews else min(1.0, self.average / 10)
+
+    def brightness(self, daily_max: int) -> int:
+        share = self.share(daily_max)
+        if share is None:  # still being rated: show what the group thinks so far
+            share = 0.5 if not self.reviews else self.average / (
+                daily_max if self.scale == "money" else 10)
+        return 1 if share < 0.4 else 2 if share < 0.8 else 3
+
+
+def load_days(db: Session, group_id: int, start: date | None = None, end: date | None = None,
+              author_id: str | None = None) -> dict[str, dict[date, Day]]:
+    query = (
+        select(Report.author_id, Report.learning_date, Report.scale, Decision.amount,
+               func.avg(Review.value), func.count(Review.value))
+        .outerjoin(Decision, Decision.report_id == Report.id)
+        .outerjoin(Review, Review.report_id == Report.id)
+        .where(Report.group_id == group_id, Report.status == "published")
+        .group_by(Report.id, Decision.amount)
+    )
+    if start:
+        query = query.where(Report.learning_date >= start.isoformat())
+    if end:
+        query = query.where(Report.learning_date <= end.isoformat())
+    if author_id:
+        query = query.where(Report.author_id == author_id)
+    days: dict[str, dict[date, Day]] = defaultdict(dict)
+    for author, learning_date, scale, amount, average, count in db.execute(query):
+        days[author][date.fromisoformat(learning_date)] = Day(
+            scale, amount, float(average) if average is not None else None, count)
+    return days
+
+
+def first_report_days(db: Session, group_id: int) -> dict[str, date]:
+    return {author: date.fromisoformat(day) for author, day in db.execute(
+        select(Report.author_id, func.min(Report.learning_date))
+        .where(Report.group_id == group_id, Report.status == "published")
+        .group_by(Report.author_id))}
+
+
+def summarize(user: User, days: dict[date, Day], start: date | None, end: date, today: date,
+              settings, began: date | None) -> dict:
+    """Share of the possible maximum between start and end.
+
+    A study day without a report counts as zero. A day whose result is not known yet
+    (no decision, no ratings) is left out so the percentage does not dip while it waits.
+    Counting begins with the person's first report ever: nobody is fined for the days
+    before they started.
+    """
+    last = min(end, today)
+    first = last + timedelta(days=1) if began is None else max(start, began) if start else began
+    scale = scale_of(user)
+    earned, counted, reported, possible = 0.0, 0, 0, 0
+    total, scores, decided = 0, [], 0
+    day = first
+    while day <= last:
+        item = days.get(day)
+        study_day = day.weekday() in user.weekdays
+        if item is not None:
+            reported += 1
+            possible += 1
+            share = item.share(settings.daily_max)
+            if share is not None:
+                earned += share
+                counted += 1
+                if item.scale == "money":
+                    total += item.amount
+                    decided += 1
+                else:
+                    scores.append(item.average)
+        elif study_day:
+            possible += 1
+            if day < today:  # today is not missed until it is over
+                counted += 1
+        day += timedelta(days=1)
     return {
-        "id": plan.id, "title": plan.title, "direction": plan.direction, "goal": plan.goal,
-        "start_date": plan.start_date, "end_date": plan.end_date,
-        "assigned_user_ids": list(db.scalars(select(Assignment.user_id).where(
-            Assignment.plan_id == plan.id
-        ))),
-        "tasks": [{"id": t.id, "title": t.title, "description": t.description,
-                   "month": t.month, "due_date": t.due_date, "completed": t.id in completed}
-                  for t in tasks],
+        "scale": scale,
+        "percent": half_up(100 * earned / counted) if counted else 0,
+        "days": reported, "days_possible": possible,
+        "total": total if scale == "money" else None,
+        "avg_score": half_up(sum(scores) / len(scores), 1) if scale == "score" and scores
+        else None,
+        "average": half_up(total / decided) if scale == "money" and decided else None,
     }
 
 
-def report_json(db: Session, report: Report, viewer: User) -> dict:
-    author = db.get(User, report.author_id)
-    task = db.get(Task, report.task_id)
-    plan = db.get(Plan, task.plan_id)
-    reviews = list(db.scalars(select(Review).where(Review.report_id == report.id)))
-    review_data = [{"reviewer_id": r.reviewer_id, "name": db.get(User, r.reviewer_id).name,
-                    "amount_minor": r.amount_minor, "comment": r.comment} for r in reviews]
-    voters = {r.reviewer_id for r in reviews}
-    targets = list(db.scalars(select(ReviewTarget.user_id).where(
-        ReviewTarget.report_id == report.id
-    )))
-    expected = sum(db.get(User, target).status == "active" or target in voters for target in targets)
-    average = None
-    if reviews:
-        average = int((Decimal(sum(r.amount_minor for r in reviews)) / len(reviews)).quantize(
-            Decimal("1"), rounding=ROUND_HALF_UP
-        ))
-    decision = db.get(Decision, report.id)
-    transfer = db.get(Transfer, report.id) if decision else None
-    payment_status = "awaiting_decision"
-    if decision:
-        payment_status = "no_payment" if decision.amount_minor == 0 else "approved"
-    if transfer:
-        payment_status = "received" if transfer.received_at else (
-            "disputed" if transfer.disputed else "sent"
-        )
+def period_bounds(period: str, today: date) -> tuple[date | None, date]:
+    if period == "week":
+        start = today - timedelta(days=today.weekday())
+        return start, start + timedelta(days=6)
+    if period == "month":
+        start = today.replace(day=1)
+        return start, (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    return None, today
+
+
+def strip(days: dict[date, Day], start: date, end: date, daily_max: int) -> list[dict]:
+    result, day = [], start
+    while day <= end:
+        item = days.get(day)
+        result.append({"date": day.isoformat(),
+                       "level": item.brightness(daily_max) if item else 0})
+        day += timedelta(days=1)
+    return result
+
+
+def hero(user: User, days: dict[date, Day], period: str, today: date, settings,
+         place: int, members: int, label: str, began: date | None) -> dict:
+    start, end = period_bounds(period, today)
+    data = summarize(user, days, start, end, today, settings, began)
+    cells, caption = [], ""
+    if period == "week":
+        cells = strip(days, start, end, settings.daily_max)
+        caption = f"{day_range(start, end)}, ярче — выше оценка"
+    elif period == "month":
+        cells = strip(days, start, today, settings.daily_max)
+        caption = f"{day_range(start, today)}, ярче — выше оценка"
+    return {**data, "label": label, "place": place, "members": members,
+            "strip": cells, "strip_caption": caption}
+
+
+def ranking(db: Session, group: Group, period: str, today: date) -> list[dict]:
+    """Active members ordered by their share of the maximum."""
+    start, end = period_bounds(period, today)
+    days = load_days(db, group.group_id, start, end)
+    began = first_report_days(db, group.group_id)
+    rows = []
+    for user in group.active:
+        data = summarize(user, days.get(user.id, {}), start, end, today, group.settings,
+                         began.get(user.id))
+        rows.append({"user": group.brief(user.id), **data, "_days": days.get(user.id, {}),
+                     "_began": began.get(user.id)})
+    rows.sort(key=lambda row: (-row["percent"], -row["days"], row["user"]["name"]))
+    for index, row in enumerate(rows, 1):
+        row["place"] = index
+    return rows
+
+
+def rating_json(db: Session, group: Group, viewer: User, period: str) -> dict:
+    settings = group.settings
+    today = current_date(settings)
+    rows = ranking(db, group, period, today)
+    mine = next(row for row in rows if row["user"]["id"] == viewer.id)
+    month = today.month - 1
+    title = {"week": "Неделя", "month": MONTHS[month].capitalize(), "all": "Всё время"}[period]
+    label = {"week": "Ты за неделю", "month": f"Ты в {MONTHS_IN[month]}",
+             "all": "Ты за всё время"}[period]
     return {
-        "id": report.id, "author_id": report.author_id, "author_name": author.name,
-        "task_id": task.id, "task_title": task.title, "direction": plan.direction,
-        "learning_date": report.learning_date, "text": report.text, "minutes": report.minutes,
-        "status": report.status, "published_at": report.published_at,
-        "photos": [{"id": p.id, "url": f"/photos/{p.id}"} for p in db.scalars(
-            select(Photo).where(Photo.report_id == report.id)
-        )],
-        "reviews": review_data, "average_minor": average, "expected_reviews": expected,
-        "my_review": next((r for r in review_data if r["reviewer_id"] == viewer.id), None),
-        "can_review": viewer.id in targets and viewer.id != report.author_id
-        and decision is None and report.status == "published",
-        "decision": None if decision is None else {
-            "amount_minor": decision.amount_minor, "reason": decision.reason,
-            "approved_by": decision.approved_by, "self_approved": decision.self_approved,
-            "created_at": decision.created_at,
-        },
-        "payment_status": payment_status,
-        "transfer": None if transfer is None else {
-            "amount_minor": transfer.amount_minor, "sent_at": transfer.sent_at,
-            "received_at": transfer.received_at, "disputed": transfer.disputed,
-        },
+        "period": period, "title": title,
+        "hero": hero(viewer, mine["_days"], period, today, settings, mine["place"], len(rows),
+                     label, mine["_began"]),
+        "rows": [{key: value for key, value in row.items() if not key.startswith("_")}
+                 | {"is_me": row["user"]["id"] == viewer.id} for row in rows],
+    }
+
+
+def streak(user: User, days: dict[date, Day], today: date) -> int:
+    """Study days in a row with a report. Days off neither add to the streak nor break it."""
+    count, day = 0, today
+    for _ in range(730):
+        if day in days:
+            count += 1
+        elif day != today and day.weekday() in user.weekdays:
+            break
+        elif day < min(days, default=today):
+            break
+        day -= timedelta(days=1)
+    return count
+
+
+def profile_json(db: Session, group: Group, viewer: User, target: User) -> dict:
+    settings = group.settings
+    today = current_date(settings)
+    rows = ranking(db, group, "month", today)
+    row = next((item for item in rows if item["user"]["id"] == target.id), None)
+    all_days = load_days(db, target.group_id, author_id=target.id).get(target.id, {})
+    month_start, _ = period_bounds("month", today)
+    month_days = {day: item for day, item in all_days.items() if day >= month_start}
+    best = None
+    shares = [(item.share(settings.daily_max), item) for item in all_days.values()]
+    known = [(share, item) for share, item in shares if share is not None]
+    if known:
+        _, top = max(known, key=lambda pair: pair[0])
+        best = {"scale": top.scale,
+                "value": top.amount if top.scale == "money" else half_up(top.average, 1)}
+    reports = list(db.scalars(
+        select(Report).where(Report.author_id == target.id, Report.status == "published")
+        .order_by(Report.learning_date.desc(), Report.published_at.desc()).limit(60)))
+    return {
+        "user": group.brief(target.id),
+        "hero": hero(target, month_days, "month", today, settings,
+                     row["place"] if row else 0, len(rows), MONTHS[today.month - 1].capitalize(),
+                     min(all_days, default=None)),
+        "streak": streak(target, all_days, today),
+        "best": best,
+        "reports_total": len(all_days),
+        "reports": report_cards(db, group, reports, viewer),
+    }
+
+
+def feed_json(db: Session, group: Group, viewer: User) -> dict:
+    settings = group.settings
+    today = current_date(settings)
+    since = today - timedelta(days=13)
+    reports = list(db.scalars(
+        select(Report).where(Report.group_id == viewer.group_id, Report.status == "published",
+                             Report.learning_date >= since.isoformat())
+        .order_by(Report.learning_date.desc(), Report.published_at.desc())))
+    queue = list(db.scalars(review_queue_query(viewer)))
+    known = {report.id for report in reports}
+    cards = {card["id"]: card for card in report_cards(
+        db, group, reports + [report for report in queue if report.id not in known], viewer)}
+    sections = []
+    for report in reports:
+        day = date.fromisoformat(report.learning_date)
+        if not sections or sections[-1]["date"] != report.learning_date:
+            title = ("Сегодня" if day == today else "Вчера" if day == today - timedelta(days=1)
+                     else day_month(day))
+            sections.append({"date": report.learning_date, "title": title, "reports": []})
+        sections[-1]["reports"].append(cards[report.id])
+    mine = next((report for report in reports if report.author_id == viewer.id
+                 and report.learning_date == today.isoformat()), None)
+    own_days = load_days(db, viewer.group_id, author_id=viewer.id).get(viewer.id, {})
+    return {
+        "today": {"date": today.isoformat(), "label": f"Сегодня, {day_month(today)}",
+                  "deadline": "23:59", "study_day": today.weekday() in viewer.weekdays,
+                  "my_report": cards[mine.id] if mine else None},
+        "streak": streak(viewer, own_days, today),
+        "to_review": [cards[report.id] for report in queue],
+        "sections": sections,
+    }
+
+
+def review_queue_query(viewer: User):
+    """Published reports this person was asked to rate and has not rated yet."""
+    reviewed = select(Review.report_id).where(Review.reviewer_id == viewer.id)
+    decided = select(Decision.report_id)
+    return (
+        select(Report).join(ReviewTarget, ReviewTarget.report_id == Report.id)
+        .where(ReviewTarget.user_id == viewer.id, Report.group_id == viewer.group_id,
+               Report.status == "published", Report.author_id != viewer.id,
+               Report.id.not_in(reviewed), Report.id.not_in(decided))
+        .order_by(Report.published_at, Report.id)
+    )
+
+
+def decisions_json(db: Session, group: Group, viewer: User) -> dict:
+    today = current_date(group.settings)
+    start, end = period_bounds("month", today)
+    pending = list(db.scalars(
+        select(Report).where(Report.group_id == viewer.group_id, Report.status == "published",
+                             Report.scale == "money",
+                             Report.id.not_in(select(Decision.report_id)))
+        .order_by(Report.published_at, Report.id)))
+    totals = dict(db.execute(
+        select(Report.author_id, func.sum(Decision.amount))
+        .join(Decision, Decision.report_id == Report.id)
+        .where(Report.group_id == viewer.group_id, Report.learning_date >= start.isoformat(),
+               Report.learning_date <= end.isoformat())
+        .group_by(Report.author_id)).all())
+    decided = db.scalar(
+        select(func.count()).select_from(Decision)
+        .join(Report, Decision.report_id == Report.id)
+        .where(Report.group_id == viewer.group_id, Report.learning_date >= start.isoformat(),
+               Report.learning_date <= end.isoformat()))
+    friends = [user for user in group.active if user.role != "admin"]
+    # Someone switched off mid-month is still owed what was already approved.
+    for user_id in totals:
+        if user_id not in {user.id for user in friends} and group.users[user_id].role != "admin":
+            friends.append(group.users[user_id])
+    by_person = sorted(({"user": group.brief(user.id), "total": int(totals.get(user.id, 0))}
+                        for user in friends), key=lambda row: (-row["total"], row["user"]["name"]))
+    return {
+        "month_title": MONTHS[today.month - 1],
+        "month_total": sum(row["total"] for row in by_person),
+        "people_count": len(by_person), "pending_count": len(pending),
+        "decided_count": decided or 0,
+        "pending": report_cards(db, group, pending, viewer),
+        "by_person": by_person,
     }

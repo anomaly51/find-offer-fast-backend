@@ -1,4 +1,3 @@
-from datetime import date
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -16,7 +15,7 @@ class GoogleLogin(Input):
 
 
 class DemoLogin(Input):
-    persona: Literal["admin", "student"] = "admin"
+    persona: Literal["admin", "vanya", "ira", "oleg", "max"] = "admin"
 
 
 class ReminderInput(Input):
@@ -29,7 +28,7 @@ class ReminderInput(Input):
     def valid_timezone(cls, value):
         try:
             ZoneInfo(value)
-        except ZoneInfoNotFoundError as exc:
+        except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("Unknown timezone") from exc
         return value
 
@@ -45,50 +44,18 @@ class MemberUpdate(Input):
     status: Literal["active", "disabled"]
 
 
-class PlanInput(Input):
-    title: str = Field(min_length=1, max_length=120)
-    direction: str = Field(min_length=1, max_length=80)
-    goal: str = Field(default="", max_length=3000)
-    start_date: date
-
-
-class TaskInput(Input):
-    title: str = Field(min_length=1, max_length=200)
-    description: str = Field(default="", max_length=5000)
-    month: int = Field(ge=1, le=12)
-    due_date: date | None = None
-
-
-class AssignmentInput(Input):
-    user_ids: list[UUID] = Field(max_length=200)
-
-
 class ReportInput(Input):
     operation_id: UUID
-    task_id: UUID
-    learning_date: date
     text: str = Field(min_length=1, max_length=10000)
     minutes: int | None = Field(default=None, ge=1, le=1440)
 
 
 class ReviewInput(Input):
-    amount_minor: int = Field(ge=0, le=50000, multiple_of=100, strict=True)
+    # The range depends on the report: hryvnias for friends, points 0..10 for the admin.
+    value: int = Field(ge=0, le=100000, strict=True)
     comment: str = Field(default="", max_length=1000)
 
 
 class DecisionInput(Input):
-    amount_minor: int = Field(ge=0, le=50000, multiple_of=100, strict=True)
-    reason: str = Field(default="", max_length=1000)
-
-
-class TransferInput(Input):
-    sent_at: int = Field(gt=0)
-
-
-class ReceiptInput(Input):
-    received: bool
-
-
-class DeviceInput(Input):
-    installation_id: UUID
-    token: str = Field(min_length=10, max_length=4096)
+    amount: int = Field(ge=0, le=100000, strict=True)
+    comment: str = Field(default="", max_length=1000)
