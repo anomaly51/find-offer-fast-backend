@@ -104,6 +104,34 @@ class Review(Base):
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
 
+class ReviewMessage(Base):
+    """A line in the talk about one rating, between the reviewer and the report's author.
+    The reviewer's comment is its first line; a "change" line records a changed rating."""
+    __tablename__ = "review_messages"
+    __table_args__ = (UniqueConstraint("author_id", "operation_id"),
+                      UniqueConstraint("report_id", "reviewer_id", "seq"))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), index=True)
+    reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    operation_id: Mapped[str] = mapped_column(String(36), default=uid)
+    seq: Mapped[int] = mapped_column(Integer)  # order inside the thread, from 1
+    kind: Mapped[str] = mapped_column(String(10), default="text")  # text | change
+    text: Mapped[str] = mapped_column(String(2000), default="")
+    old_value: Mapped[int | None] = mapped_column(Integer)
+    new_value: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+
+
+class ThreadRead(Base):
+    """How far a person has read the talk about one rating."""
+    __tablename__ = "thread_reads"
+    report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), primary_key=True)
+    reviewer_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class Decision(Base):
     __tablename__ = "decisions"
     report_id: Mapped[str] = mapped_column(ForeignKey("reports.id"), primary_key=True)

@@ -4,7 +4,17 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from .models import Decision, Report, Review, ReviewTarget, User, now, uid
+from .models import (
+    Decision,
+    Report,
+    Review,
+    ReviewMessage,
+    ReviewTarget,
+    ThreadRead,
+    User,
+    now,
+    uid,
+)
 from .services import current_date
 
 
@@ -38,7 +48,8 @@ def seed_demo(db: Session, settings):
     db.flush()
     active = [people[key] for key in ("admin", "ira", "vanya", "oleg")]
 
-    def report(author, days_ago, clock, body, minutes, ratings, final=None, comment=""):
+    def report(author, days_ago, clock, body, minutes, ratings, final=None, comment="",
+               fresh=False):
         day = today - timedelta(days=days_ago)
         hour, minute = clock
         published = int(datetime.combine(day, time(hour, minute), zone).timestamp())
@@ -54,6 +65,13 @@ def seed_demo(db: Session, settings):
         for reviewer, (value, note) in ratings.items():
             db.add(Review(report_id=item.id, reviewer_id=people[reviewer].id, value=value,
                           comment=note, updated_at=published + 600))
+            if note:  # a comment is the first line of the talk about the rating
+                db.add(ReviewMessage(report_id=item.id, reviewer_id=people[reviewer].id,
+                                     author_id=people[reviewer].id, seq=1, text=note,
+                                     created_at=min(published + 600, now() - 60)))
+                if not fresh:  # old talks are read; today's wait for an answer
+                    db.add(ThreadRead(report_id=item.id, reviewer_id=people[reviewer].id,
+                                      user_id=people[author].id, seq=1))
         if final is not None:
             db.add(Decision(report_id=item.id, approved_by=people["admin"].id, amount=final,
                             reason=comment, review_snapshot=[], created_at=published + 3600))
@@ -95,7 +113,9 @@ def seed_demo(db: Session, settings):
     report("ira", 0, (20, 15), "English B2, unit 13\nPresent Perfect Continuous, 40 упражнений "
            "и эссе на 200 слов.", 120, {"oleg": (400, "")})
     report("oleg", 0, (18, 2), "Docker, сети\nBridge, host и overlay. Поднял два контейнера "
-           "в одной сети и связал их по имени.", 60, {"ira": (300, ""), "admin": (200, "")})
+           "в одной сети и связал их по имени.", 60,
+           {"ira": (300, ""), "admin": (200, "Мало практики: покажи compose-файл.")},
+           fresh=True)
     report("admin", 0, (16, 40), "Kubernetes\nРазобрал автоскейлинг нод в Kubernetes: Cluster "
            "Autoscaler и Karpenter. Поднял тестовый кластер, записал конспект.", 180,
            {"ira": (8, ""), "oleg": (9, "")})
