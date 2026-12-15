@@ -219,7 +219,8 @@ def test_attachments_pictures_files_and_privacy(scenario):
     assert download.content == b"%PDF-1.7 demo"
     assert download.headers["content-disposition"].startswith("attachment")
     assert download.headers["x-content-type-options"] == "nosniff"
-    # Nothing can be added or removed after the report went to the group.
+    # Nothing can be added or removed once the result is final.
+    scenario["decide"](published, 400)
     assert attach(client, published, vanya, "late.txt", b"late", "text/plain").status_code == 409
     assert client.delete(f'/attachments/{photo["id"]}', headers=vanya["headers"]).status_code == 409
     waiting = scenario["login"]("max@gmail.com", activate=False)
@@ -274,11 +275,125 @@ def test_friends_are_rated_in_money_and_admin_decides(scenario):
     assert decided["decision"]["comment"] == "Хороший день"
     assert decided["decision"]["decided_by"]["short_name"] == "Влад"
     assert scenario["decide"](report, 400)["final_amount"] == 400  # a repeated tap is harmless
-    assert "уже принято" in scenario["decide"](report, 300, expect=409)["detail"]
     scenario["rate"](report, ira, 100, expect=409)  # ratings close with the decision
     with Session(scenario["engine"]) as db:
         snapshot = db.get(Decision, report["id"]).review_snapshot
         assert sorted(item["value"] for item in snapshot) == [400, 500]
+
+
+def test_the_admin_can_change_a_decision(scenario):
+    client, vanya, ira = (scenario[key] for key in ("client", "vanya", "ira"))
+    report = scenario["publish"]()
+    scenario["rate"](report, ira, 300)
+    scenario["decide"](report, 400, "Хороший день")
+    changed = scenario["decide"](report, 300)
+    # The new sum is the result; what was said with the first decision stays.
+    assert changed["final_amount"] == 300 and changed["state"] == "decided"
+    assert changed["decision"]["amount"] == 300 and changed["decision"]["comment"] == "Хороший день"
+    lines = [(m["kind"], m["old_value"], m["new_value"]) for m in changed["chat"]["messages"]]
+    assert lines == [("decision", None, 400), ("decision", 400, 300)]
+    assert scenario["decide"](report, 200, "Передумал")["decision"]["comment"] == "Передумал"
+    # The author sees the latest sum, in the report and in the month's total.
+    seen = client.get(f'/reports/{report["id"]}', headers=vanya["headers"]).json()
+    assert seen["final_amount"] == 200 and len(seen["chat"]["messages"]) == 3
+    assert client.get("/rating?period=month", headers=vanya["headers"]).json()["hero"]["total"] == 200
+    scenario["decide"](report, 525, expect=422)
+    scenario["rate"](report, ira, 500, expect=409)  # ratings stay closed
+    with Session(scenario["engine"]) as db:
+        actions = list(db.scalars(select(AuditEvent.action).where(
+            AuditEvent.object_id == report["id"], AuditEvent.action.like("decision%"))))
+        assert sorted(actions) == ["decision_changed", "decision_changed", "decision_made"]
+
+
+def test_a_sent_report_can_be_fixed_until_its_result_is_final(scenario):
+    client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
+    report = scenario["publish"]()
+    base = f'/reports/{report["id"]}'
+    assert report["can_edit"] and report["edited_at"] is None
+
+    def edit(person, words, minutes=180, expect=200):
+        response = client.patch(base, json={"text": words, "minutes": minutes},
+                                headers=person["headers"])
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    edit(ira, "чужой отчёт", expect=403)
+    edit(vanya, "", expect=422)
+    # Saving the same words is not an edit.
+    assert edit(vanya, "SQL, JOIN\nПрошёл 3 урока.", 120)["edited_at"] is None
+    scenario["rate"](report, ira, 300)
+    fixed = edit(vanya, "SQL, JOIN\nПрошёл 4 урока.")
+    assert fixed["text"].endswith("4 урока.") and fixed["minutes"] == 180 and fixed["edited_at"]
+    assert fixed["title"] == "SQL, JOIN" and fixed["preview"] == "Прошёл 4 урока."
+    # A forgotten file can be added, and a wrong one taken off.
+    added = attach(client, report, vanya, "notes.txt", b"notes", "text/plain")
+    assert added.status_code == 200, added.text
+    assert attach(client, report, ira, "x.txt", b"x", "text/plain").status_code == 403
+    seen = client.get(base, headers=ira["headers"]).json()
+    assert seen["text"].endswith("4 урока.") and seen["edited_at"] and not seen["can_edit"]
+    assert [item["name"] for item in seen["attachments"]] == ["notes.txt"]
+    assert seen["my_review"]["value"] == 300  # ratings given before the edit stay
+    assert client.delete(f'/attachments/{added.json()["id"]}',
+                         headers=vanya["headers"]).status_code == 204
+    assert client.get(base, headers=ira["headers"]).json()["attachments"] == []
+    # The decision closes the report for good.
+    scenario["decide"](report, 400)
+    assert not client.get(base, headers=vanya["headers"]).json()["can_edit"]
+    assert "нельзя менять" in edit(vanya, "поздно", expect=409)["detail"]
+    assert attach(client, report, vanya, "late.txt", b"late", "text/plain").status_code == 409
+    # The admin's own report is rated in points: it closes once everyone has rated it.
+    own = scenario["publish"](admin, content="Kubernetes")
+    scenario["rate"](own, vanya, 8)
+    assert client.patch(f'/reports/{own["id"]}', json={"text": "Kubernetes, HPA"},
+                        headers=admin["headers"]).status_code == 200
+    scenario["rate"](own, ira, 9)
+    assert client.patch(f'/reports/{own["id"]}', json={"text": "поздно"},
+                        headers=admin["headers"]).status_code == 409
+    with Session(scenario["engine"]) as db:
+        edits = db.scalar(select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.action == "report_edited"))
+        assert edits == 4  # two saves of the text, a file added, a file removed
+
+
+def test_older_reports_come_page_by_page(scenario):
+    client, vanya, ira = (scenario[k] for k in ("client", "vanya", "ira"))
+    # Forty days of reports: Ваня every day, Ира every third day.
+    for day in range(40):
+        scenario["publish"](vanya, content=f"День {day}")
+        if day % 3 == 0:
+            scenario["publish"](ira, content=f"Ира {day}")
+        scenario["next_day"]()
+    feed = client.get("/feed", headers=vanya["headers"]).json()
+    shown = [card for section in feed["sections"] for card in section["reports"]]
+    assert feed["since"] == "2027-01-03" and min(card["date"] for card in shown) >= feed["since"]
+
+    def page(person, scope, before=None):
+        query = f"/reports?scope={scope}" + (f"&before={before}" if before else "")
+        response = client.get(query, headers=person["headers"])
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = page(vanya, "mine")
+    titles = [card["title"] for card in first["reports"]]
+    # The feed ends on 3 January; the page before it holds the fourteen days up to 2 January.
+    assert titles[0] == "День 26" and titles[-1] == "День 13" and len(titles) == 14
+    assert all(card["is_mine"] for card in first["reports"]) and first["next"] == "2026-12-20"
+    second = page(vanya, "mine", first["next"])
+    assert [card["title"] for card in second["reports"]][0] == "День 12"
+    assert len(second["reports"]) == 13 and second["next"] is None
+    assert page(vanya, "mine", "2026-12-07") == {"reports": [], "next": None}
+    # Other people's reports are a list of their own: the two weeks that end on the newest one.
+    others = page(vanya, "group")
+    assert [card["title"] for card in others["reports"]] == [
+        "Ира 24", "Ира 21", "Ира 18", "Ира 15", "Ира 12"]
+    assert not any(card["is_mine"] for card in others["reports"])
+    rest = page(vanya, "group", others["next"])
+    assert [card["title"] for card in rest["reports"]] == [
+        "Ира 9", "Ира 6", "Ира 3", "Ира 0"] and rest["next"] is None
+    # A date inside the feed's two weeks never repeats what the feed already shows.
+    assert page(vanya, "mine", "2027-01-10")["reports"][0]["title"] == "День 26"
+    assert client.get("/reports?scope=all", headers=vanya["headers"]).status_code == 422
+    assert client.get("/reports?before=вчера", headers=vanya["headers"]).status_code == 422
 
 
 def test_the_whole_group_talks_under_a_report(scenario):
