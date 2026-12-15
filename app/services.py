@@ -306,6 +306,10 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
             else None,
             "chat": chat_json(group, lines[report.id], read.get(report.id, 0), hidden, viewer,
                               full=detail),
+            # The author may still fix a report while its result is not final.
+            "edited_at": report.edited_at,
+            "can_edit": (report.author_id == viewer.id and report.status == "published"
+                         and state == "reviewing"),
         }
         if detail:
             card.update({
@@ -577,7 +581,33 @@ def feed_json(db: Session, group: Group, viewer: User) -> dict:
         "chats": unread_chats(db, group, viewer),
         "to_review": [cards[report.id] for report in queue],
         "sections": sections,
+        # Where the feed stops: older reports are read from /reports, page by page.
+        "since": since.isoformat(),
     }
+
+
+ARCHIVE_DAYS = 14
+
+
+def archive_json(db: Session, group: Group, viewer: User, scope: str,
+                 before: date | None) -> dict:
+    """Reports older than the feed shows: the next two weeks that have any, newest first."""
+    today = current_date(group.settings)
+    edge = min(before or today, today - timedelta(days=13)).isoformat()
+    own = Report.author_id == viewer.id
+    where = [Report.group_id == viewer.group_id, Report.status == "published",
+             own if scope == "mine" else ~own]
+    newest = db.scalar(select(func.max(Report.learning_date)).where(
+        *where, Report.learning_date < edge))
+    if newest is None:
+        return {"reports": [], "next": None}
+    start = (date.fromisoformat(newest) - timedelta(days=ARCHIVE_DAYS - 1)).isoformat()
+    reports = list(db.scalars(
+        select(Report).where(*where, Report.learning_date < edge, Report.learning_date >= start)
+        .order_by(Report.learning_date.desc(), Report.published_at.desc())))
+    more = db.scalar(select(Report.id).where(*where, Report.learning_date < start).limit(1))
+    return {"reports": report_cards(db, group, reports, viewer),
+            "next": start if more else None}
 
 
 def review_queue_query(viewer: User):

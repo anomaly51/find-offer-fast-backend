@@ -8,6 +8,7 @@ import re
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
+from datetime import date
 from pathlib import PurePath
 from typing import Literal
 from uuid import UUID
@@ -52,6 +53,7 @@ from .services import (
     RATING_KINDS,
     Group,
     add_message,
+    archive_json,
     attachment_json,
     audit,
     current_date,
@@ -295,6 +297,12 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     def decisions(user: User = Depends(admin_user), db: Session = Depends(get_db)):
         return decisions_json(db, group_of(db, user), user)
 
+    @app.get("/reports")
+    def older_reports(scope: Literal["mine", "group"] = "mine", before: date | None = None,
+                      user: User = Depends(active_user), db: Session = Depends(get_db)):
+        """What the feed no longer shows, two weeks at a time; `next` is the next `before`."""
+        return archive_json(db, group_of(db, user), user, scope, before)
+
     @app.get("/reports/{report_id}")
     def read_report(report_id: UUID, user: User = Depends(active_user),
                     db: Session = Depends(get_db)):
@@ -347,18 +355,44 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         remove_files(stale)
         return report_detail(db, group_of(db, user), report, user)
 
-    def own_draft(db: Session, report_id: UUID, user: User) -> Report:
+    def own_editable(db: Session, report_id: UUID, user: User) -> Report:
+        """The author's draft, or a sent report whose result is not final yet."""
         report = get_report(db, str(report_id), user, lock=True)
         if report.author_id != user.id:
             raise HTTPException(403, "Это не твой отчёт.")
         if report.status != "draft":
-            raise HTTPException(409, "Отчёт уже отправлен, его нельзя менять.")
+            card = report_detail(db, group_of(db, user), report, user)
+            if not card["can_edit"]:
+                raise HTTPException(409, "Итог уже подведён — отчёт больше нельзя менять.")
         return report
+
+    def edited(db: Session, report: Report, user: User):
+        """Marks a sent report as changed and, after the commit, tells the group to look again."""
+        if report.status != "published":
+            return lambda: None
+        report.edited_at = now()
+        audit(db, user, "report_edited", report.id)
+        readers = group_of(db, user).active_ids()
+        return lambda: emit((readers, {"type": "refresh"}))
+
+    @app.patch("/reports/{report_id}")
+    def edit_report(report_id: UUID, body: s.ReportEdit, user: User = Depends(active_user),
+                    db: Session = Depends(get_db)):
+        report = own_editable(db, report_id, user)
+        if report.status != "published":
+            raise HTTPException(409, "Отчёт ещё не отправлен.")
+        tell = lambda: None  # noqa: E731
+        if (report.text, report.minutes) != (body.text, body.minutes):
+            report.text, report.minutes = body.text, body.minutes
+            tell = edited(db, report, user)
+        commit(db)
+        tell()
+        return report_detail(db, group_of(db, user), report, user)
 
     @app.post("/reports/{report_id}/attachments")
     def upload(report_id: UUID, file: UploadFile = File(...), user: User = Depends(active_user),
                db: Session = Depends(get_db)):
-        report = own_draft(db, report_id, user)
+        report = own_editable(db, report_id, user)
         content = file.file.read(upload_limit + 1)
         if len(content) > upload_limit:
             raise HTTPException(413, f"Файл больше {settings.max_upload_mb} МБ.")
@@ -393,11 +427,13 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                               name=name, content_type=content_type or "application/octet-stream",
                               digest=digest, filename=filename, position=position)
         db.add(item)
+        tell = edited(db, report, user)
         try:
             commit(db)
         except HTTPException:
             remove_files([item])
             raise
+        tell()
         return attachment_json(item)
 
     @app.delete("/attachments/{attachment_id}", status_code=204)
@@ -406,10 +442,12 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         item = db.get(Attachment, str(attachment_id))
         if item is None:
             return Response(status_code=204)
-        own_draft(db, UUID(item.report_id), user)
+        report = own_editable(db, UUID(item.report_id), user)
         db.delete(item)
+        tell = edited(db, report, user)
         commit(db)
         remove_files([item])
+        tell()
         return Response(status_code=204)
 
     @app.get("/attachments/{attachment_id}")
@@ -572,19 +610,27 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         check_amount(body.amount)
         group = group_of(db, user)
         existing = db.get(Decision, report.id)
-        if existing is not None:
-            if existing.amount != body.amount:
-                raise HTTPException(409, f"Решение уже принято: {existing.amount} ₴.")
-            return report_detail(db, group, report, user)
-        reviews = list(db.scalars(select(Review).where(Review.report_id == report.id)))
-        snapshot = [{"reviewer_id": item.reviewer_id, "value": item.value,
-                     "comment": item.comment} for item in reviews]
-        db.add(Decision(report_id=report.id, approved_by=user.id, amount=body.amount,
-                        reason=body.comment, review_snapshot=snapshot))
-        # The final sum is part of the report's chat too: it can be discussed there.
-        line = add_message(db, report.id, user, kind="decision", body=body.comment,
-                           new=body.amount)
-        audit(db, user, "decision_made", report.id, amount=body.amount)
+        if existing is not None and existing.amount == body.amount:
+            return report_detail(db, group, report, user)  # a repeated tap is harmless
+        if existing is None:
+            reviews = list(db.scalars(select(Review).where(Review.report_id == report.id)))
+            snapshot = [{"reviewer_id": item.reviewer_id, "value": item.value,
+                         "comment": item.comment} for item in reviews]
+            db.add(Decision(report_id=report.id, approved_by=user.id, amount=body.amount,
+                            reason=body.comment, review_snapshot=snapshot))
+            # The final sum is part of the report's chat too: it can be discussed there.
+            line = add_message(db, report.id, user, kind="decision", body=body.comment,
+                               new=body.amount)
+            audit(db, user, "decision_made", report.id, amount=body.amount)
+        else:
+            # The admin thought again: the chat keeps both sums, the report shows the new one.
+            line = add_message(db, report.id, user, kind="decision", body=body.comment,
+                               old=existing.amount, new=body.amount)
+            audit(db, user, "decision_changed", report.id, amount=body.amount,
+                  was=existing.amount)
+            existing.amount, existing.approved_by = body.amount, user.id
+            if body.comment:  # changing the sum alone does not erase what was said
+                existing.reason = body.comment
         commit(db)
         emit(([report.author_id], {"type": "decision", "report_id": report.id,
                                    "amount": body.amount}),

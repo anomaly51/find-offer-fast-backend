@@ -50,6 +50,11 @@ class ReportInput(Input):
     minutes: int | None = Field(default=None, ge=1, le=1440)
 
 
+class ReportEdit(Input):
+    text: str = Field(min_length=1, max_length=10000)
+    minutes: int | None = Field(default=None, ge=1, le=1440)
+
+
 class ReviewInput(Input):
     # The range depends on the report: hryvnias for friends, points 0..10 for the admin.
     value: int = Field(ge=0, le=100000, strict=True)

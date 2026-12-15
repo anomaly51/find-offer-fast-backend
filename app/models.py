@@ -71,6 +71,8 @@ class Report(Base):
     status: Mapped[str] = mapped_column(String(20), default="draft")
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
     published_at: Mapped[int | None] = mapped_column(BigInteger)
+    # Set when the author changes a report the group has already seen.
+    edited_at: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class Attachment(Base):
