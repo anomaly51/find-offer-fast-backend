@@ -23,9 +23,35 @@ def bootstrap(engine, settings):
         db.execute(text("SELECT pg_advisory_xact_lock(77002841)"))
         if settings.demo_mode:
             seed_demo(db, settings)
+            seed_demo_plans(db, settings)
         elif db.scalar(select(User).where(User.email == settings.admin_email)) is None:
             db.add(User(email=settings.admin_email, name="Влад", role="admin", status="active"))
         db.commit()
+
+
+DEMO_PLANS = {
+    "vanya@demo.invalid": ("devops", "DevOps-инженер", "Найти первую работу DevOps"),
+    "ira@demo.invalid": ("frontend", "Frontend-разработчик", "Оффер на React"),
+    "oleg@demo.invalid": ("qa", "Тестировщик", "Работа QA с автотестами"),
+    "admin@demo.invalid": ("python", "Python-бэкенд", "Писать свои сервисы"),
+}
+
+
+def seed_demo_plans(db: Session, settings):
+    """Everyone in the demo group studies for something else: a plan each, if there is none."""
+    from . import plan as plans
+    from .models import Plan
+    start = current_date(settings) - timedelta(days=47)
+    start -= timedelta(days=start.weekday())
+    for email, (template, title, goal) in DEMO_PLANS.items():
+        user = db.scalar(select(User).where(User.email == email))
+        if user is None or db.scalar(select(Plan.id).where(Plan.user_id == user.id)):
+            continue
+        plan = Plan(group_id=user.group_id, user_id=user.id, title=title, goal=goal,
+                    start_date=start.isoformat())
+        db.add(plan)
+        db.flush()
+        plans.fill_from_template(db, plan, plans.TEMPLATES[template])
 
 
 def seed_demo(db: Session, settings):

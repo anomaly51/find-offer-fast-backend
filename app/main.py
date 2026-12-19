@@ -30,6 +30,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from . import plan as plans
 from . import schemas as s
 from .auth import active_user, admin_user, identity, issue_session, session_user
 from .auth import router as auth_router
@@ -39,6 +40,12 @@ from .db import commit, get_db, make_engine
 from .models import (
     Attachment,
     Decision,
+    Excuse,
+    Payout,
+    Plan,
+    PlanPause,
+    PlanStage,
+    PlanTopic,
     Report,
     ReportMessage,
     Review,
@@ -56,6 +63,7 @@ from .services import (
     archive_json,
     attachment_json,
     audit,
+    can_fix,
     current_date,
     decisions_json,
     feed_json,
@@ -278,6 +286,12 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
 
     # ---- reading ---------------------------------------------------------------------
 
+    @app.get("/plan/today")
+    def plan_today(day: date | None = None, user: User = Depends(active_user),
+                   db: Session = Depends(get_db)):
+        """The topic the plan asks for today, or for a missed day being made up."""
+        return {"topic": plans.step_today(db, group_of(db, user), user, day)}
+
     @app.get("/feed")
     def feed(user: User = Depends(active_user), db: Session = Depends(get_db)):
         return feed_json(db, group_of(db, user), user)
@@ -296,6 +310,290 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     @app.get("/decisions")
     def decisions(user: User = Depends(admin_user), db: Session = Depends(get_db)):
         return decisions_json(db, group_of(db, user), user)
+
+    # ---- study plans -------------------------------------------------------------------
+
+    def plan_target(db: Session, user: User, user_id: UUID) -> User:
+        target = group_of(db, user).users.get(str(user_id))
+        if target is None or target.status == "pending":
+            raise HTTPException(404, "Участник не найден.")
+        return target
+
+    def changed(db: Session, user: User, target: User, action: str, **data):
+        """Every edit of a plan is logged and shows up on the owner's phone at once."""
+        audit(db, user, action, target.id, **data)
+        commit(db)
+        emit(({target.id, user.id}, {"type": "plan"}))
+        return plans.plan_json(db, group_of(db, user), user, target)
+
+    def owner_of(db: Session, user: User, plan_id: str) -> tuple[Plan, User]:
+        plan = db.scalar(select(Plan).where(Plan.id == plan_id, Plan.group_id == user.group_id)
+                         .with_for_update())
+        if plan is None:
+            raise HTTPException(404, "План не найден.")
+        return plan, group_of(db, user).users[plan.user_id]
+
+    @app.get("/plan")
+    def my_plan(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        return plans.plan_json(db, group_of(db, user), user, user)
+
+    @app.get("/plans")
+    def all_plans(user: User = Depends(active_user), db: Session = Depends(get_db)):
+        """Everyone sees how far everyone is: the plan is the group's common road."""
+        return plans.plans_json(db, group_of(db, user))
+
+    @app.get("/users/{user_id}/plan")
+    def someones_plan(user_id: UUID, user: User = Depends(active_user),
+                      db: Session = Depends(get_db)):
+        return plans.plan_json(db, group_of(db, user), user, plan_target(db, user, user_id))
+
+    @app.put("/users/{user_id}/plan")
+    def save_plan(user_id: UUID, body: s.PlanInput, user: User = Depends(admin_user),
+                  db: Session = Depends(get_db)):
+        """Creates the plan or changes its name, goal and first day."""
+        target = plan_target(db, user, user_id)
+        db.execute(select(User.id).where(User.id == target.id).with_for_update())
+        plan = db.scalar(select(Plan).where(Plan.user_id == target.id))
+        if plan is None:
+            plan = Plan(group_id=user.group_id, user_id=target.id, title=body.title,
+                        goal=body.goal, start_date=body.start_date.isoformat())
+            db.add(plan)
+            db.flush()
+        plan.title, plan.goal, plan.start_date = body.title, body.goal, body.start_date.isoformat()
+        empty = db.scalar(select(PlanStage.id).where(PlanStage.plan_id == plan.id).limit(1)) is None
+        if empty and body.copy_from:
+            plans.copy_plan(db, plan_target(db, user, body.copy_from), plan)
+        elif empty and body.template:
+            plans.fill_from_template(db, plan, plans.TEMPLATES[body.template])
+        return changed(db, user, target, "plan_saved", start=plan.start_date)
+
+    @app.delete("/users/{user_id}/plan")
+    def drop_plan(user_id: UUID, user: User = Depends(admin_user), db: Session = Depends(get_db)):
+        target = plan_target(db, user, user_id)
+        plan = db.scalar(select(Plan).where(Plan.user_id == target.id).with_for_update())
+        if plan is not None:
+            for model in (PlanTopic, PlanPause, PlanStage):
+                for item in db.scalars(select(model).where(model.plan_id == plan.id)):
+                    db.delete(item)
+                db.flush()
+            db.delete(plan)
+        return changed(db, user, target, "plan_deleted")
+
+    def renumber(items):
+        for index, item in enumerate(items):
+            item.position = index
+
+    def move(items: list, item, step: int):
+        index = items.index(item)
+        other = index + step
+        if 0 <= other < len(items):
+            items[index], items[other] = items[other], items[index]
+        renumber(items)
+
+    @app.post("/plans/{plan_id}/stages")
+    def add_stage(plan_id: UUID, body: s.StageInput, user: User = Depends(admin_user),
+                  db: Session = Depends(get_db)):
+        plan, target = owner_of(db, user, str(plan_id))
+        count = len(list(db.scalars(select(PlanStage.id).where(PlanStage.plan_id == plan.id))))
+        db.add(PlanStage(plan_id=plan.id, title=body.title, position=count))
+        return changed(db, user, target, "plan_stage_added", title=body.title)
+
+    def stage_of(db: Session, user: User, stage_id: UUID):
+        stage = db.get(PlanStage, str(stage_id))
+        if stage is None:
+            raise HTTPException(404, "Этап не найден.")
+        plan, target = owner_of(db, user, stage.plan_id)
+        stages = list(db.scalars(select(PlanStage).where(PlanStage.plan_id == plan.id)
+                                 .order_by(PlanStage.position, PlanStage.id)))
+        return stage, stages, plan, target
+
+    @app.patch("/plan-stages/{stage_id}")
+    def edit_stage(stage_id: UUID, body: s.StageEdit, user: User = Depends(admin_user),
+                   db: Session = Depends(get_db)):
+        stage, stages, _, target = stage_of(db, user, stage_id)
+        if body.title:
+            stage.title = body.title
+        if body.move:
+            move(stages, stage, body.move)
+        return changed(db, user, target, "plan_stage_edited", stage=stage.id)
+
+    @app.delete("/plan-stages/{stage_id}")
+    def drop_stage(stage_id: UUID, user: User = Depends(admin_user),
+                   db: Session = Depends(get_db)):
+        stage, stages, _, target = stage_of(db, user, stage_id)
+        for topic in db.scalars(select(PlanTopic).where(PlanTopic.stage_id == stage.id)):
+            db.delete(topic)
+        db.flush()
+        db.delete(stage)
+        renumber([item for item in stages if item is not stage])
+        return changed(db, user, target, "plan_stage_deleted", title=stage.title)
+
+    def stage_topics(db: Session, stage_id: str) -> list[PlanTopic]:
+        return list(db.scalars(select(PlanTopic).where(PlanTopic.stage_id == stage_id)
+                               .order_by(PlanTopic.position, PlanTopic.id)))
+
+    @app.post("/plan-stages/{stage_id}/topics")
+    def add_topic(stage_id: UUID, body: s.TopicInput, user: User = Depends(admin_user),
+                  db: Session = Depends(get_db)):
+        stage, _, plan, target = stage_of(db, user, stage_id)
+        db.add(PlanTopic(plan_id=plan.id, stage_id=stage.id, title=body.title, body=body.body,
+                         task=body.task, links=body.links, days=body.days,
+                         position=len(stage_topics(db, stage.id))))
+        return changed(db, user, target, "plan_topic_added", title=body.title)
+
+    def topic_of(db: Session, user: User, topic_id: UUID):
+        topic = db.get(PlanTopic, str(topic_id))
+        if topic is None:
+            raise HTTPException(404, "Тема не найдена.")
+        plan, target = owner_of(db, user, topic.plan_id)
+        return topic, plan, target
+
+    @app.patch("/plan-topics/{topic_id}")
+    def edit_topic(topic_id: UUID, body: s.TopicEdit, user: User = Depends(admin_user),
+                   db: Session = Depends(get_db)):
+        topic, plan, target = topic_of(db, user, topic_id)
+        for field in ("title", "body", "task", "links", "days", "skipped"):
+            value = getattr(body, field)
+            if value is not None:
+                setattr(topic, field, value)
+        if body.stage_id and str(body.stage_id) != topic.stage_id:
+            stage = db.get(PlanStage, str(body.stage_id))
+            if stage is None or stage.plan_id != plan.id:
+                raise HTTPException(404, "Этап не найден.")
+            old = [item for item in stage_topics(db, topic.stage_id) if item is not topic]
+            topic.stage_id, topic.position = stage.id, len(stage_topics(db, stage.id))
+            renumber(old)
+        if body.move:
+            move(stage_topics(db, topic.stage_id), topic, body.move)
+        return changed(db, user, target, "plan_topic_edited", topic=topic.id)
+
+    @app.delete("/plan-topics/{topic_id}")
+    def drop_topic(topic_id: UUID, user: User = Depends(admin_user),
+                   db: Session = Depends(get_db)):
+        topic, _, target = topic_of(db, user, topic_id)
+        rest = [item for item in stage_topics(db, topic.stage_id) if item is not topic]
+        db.delete(topic)
+        renumber(rest)
+        return changed(db, user, target, "plan_topic_deleted", title=topic.title)
+
+    @app.post("/plans/{plan_id}/pauses")
+    def add_pause(plan_id: UUID, body: s.PauseInput, user: User = Depends(admin_user),
+                  db: Session = Depends(get_db)):
+        plan, target = owner_of(db, user, str(plan_id))
+        db.add(PlanPause(plan_id=plan.id, day=body.day.isoformat(), days=body.days,
+                         reason=body.reason))
+        return changed(db, user, target, "plan_paused", day=body.day.isoformat(), days=body.days)
+
+    @app.delete("/plan-pauses/{pause_id}")
+    def drop_pause(pause_id: UUID, user: User = Depends(admin_user),
+                   db: Session = Depends(get_db)):
+        pause = db.get(PlanPause, str(pause_id))
+        if pause is None:
+            raise HTTPException(404, "Пауза не найдена.")
+        _, target = owner_of(db, user, pause.plan_id)
+        db.delete(pause)
+        return changed(db, user, target, "plan_pause_deleted", day=pause.day)
+
+    # ---- missed days and payouts ------------------------------------------------------
+
+    @app.post("/excuses")
+    def ask_excuse(body: s.ExcuseInput, user: User = Depends(active_user),
+                   db: Session = Depends(get_db)):
+        """Asks the admin not to count a missed study day."""
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        group = group_of(db, user)
+        day = body.day.isoformat()
+        if not can_fix(user, body.day, current_date(settings)) or published_on(db, user.id, day):
+            raise HTTPException(409, "Для этого дня уже нельзя попросить.")
+        excuse = db.scalar(select(Excuse).where(Excuse.user_id == user.id, Excuse.day == day))
+        if excuse is None:
+            excuse = Excuse(group_id=user.group_id, user_id=user.id, day=day, reason=body.reason)
+            db.add(excuse)
+        elif excuse.status == "pending":
+            excuse.reason = body.reason
+        else:
+            raise HTTPException(409, "По этому дню уже есть ответ.")
+        db.flush()
+        audit(db, user, "excuse_asked", excuse.id, day=day)
+        commit(db)
+        emit((group.active_ids("admin") + [user.id], {"type": "refresh"}))
+        return feed_json(db, group, user)
+
+    @app.post("/excuses/{excuse_id}/decision")
+    def decide_excuse(excuse_id: UUID, body: s.ExcuseDecision, user: User = Depends(admin_user),
+                      db: Session = Depends(get_db)):
+        group = group_of(db, user)
+        excuse = db.scalar(select(Excuse).where(
+            Excuse.id == str(excuse_id), Excuse.group_id == user.group_id).with_for_update())
+        if excuse is None:
+            raise HTTPException(404, "Просьба не найдена.")
+        if excuse.status == "pending":
+            excuse.status = "approved" if body.approve else "rejected"
+            excuse.decided_by = user.id
+            audit(db, user, "excuse_" + excuse.status, excuse.id, day=excuse.day)
+            commit(db)
+            emit((group.active_ids(), {"type": "refresh"}),
+                 ([excuse.user_id], {"type": "excuse", "approved": body.approve,
+                                     "day": excuse.day}))
+        return decisions_json(db, group, user)
+
+    @app.post("/payouts")
+    def pay(body: s.PayoutInput, user: User = Depends(admin_user), db: Session = Depends(get_db)):
+        """Marks what is still owed to a friend for the given days as handed over.
+
+        The days can be a whole month, a week or any picked by hand; only approved sums count."""
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        group = group_of(db, user)
+        target = str(body.user_id)
+        if target not in group.users:
+            raise HTTPException(404, "Человек не найден.")
+        days = sorted({day.isoformat() for day in body.days})
+        owed = list(db.scalars(
+            select(Decision).join(Report, Report.id == Decision.report_id)
+            .where(Report.author_id == target, Report.group_id == user.group_id,
+                   Report.status == "published", Report.learning_date.in_(days),
+                   Decision.amount > Decision.paid).with_for_update()))
+        due = sum(item.amount - item.paid for item in owed)
+        if due > 0:  # a repeated tap pays nothing twice
+            parts = {item.report_id: item.amount - item.paid for item in owed}
+            for item in owed:
+                item.paid, item.paid_at = item.amount, now()
+            db.add(Payout(group_id=user.group_id, user_id=target, days=days, amount=due,
+                          parts=parts, paid_by=user.id))
+            audit(db, user, "payout", target, days=days, amount=due)
+            commit(db)
+            emit(([target], {"type": "payout", "amount": due}),
+                 (group.active_ids(), {"type": "refresh"}))
+        return decisions_json(db, group, user)
+
+    @app.delete("/payouts/{payout_id}")
+    def undo_payout(payout_id: UUID, user: User = Depends(admin_user),
+                    db: Session = Depends(get_db)):
+        """Takes a payout back: its days are owed again, as if it had not been marked."""
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        group = group_of(db, user)
+        payout = db.scalar(select(Payout).where(
+            Payout.id == str(payout_id), Payout.group_id == user.group_id).with_for_update())
+        if payout is not None:  # a repeated tap finds nothing and changes nothing
+            if payout.parts:
+                for item in db.scalars(select(Decision).where(
+                        Decision.report_id.in_(list(payout.parts))).with_for_update()):
+                    item.paid = max(0, item.paid - payout.parts[item.report_id])
+                    item.paid_at = item.paid_at if item.paid else None
+            else:  # recorded before payouts kept their parts: its days go back whole
+                days = (Report.learning_date.in_(payout.days) if payout.days
+                        else Report.learning_date.startswith(payout.month or "-"))
+                for item in db.scalars(
+                        select(Decision).join(Report, Report.id == Decision.report_id)
+                        .where(Report.author_id == payout.user_id,
+                               Report.group_id == user.group_id, days).with_for_update()):
+                    item.paid, item.paid_at = 0, None
+            audit(db, user, "payout_undone", payout.user_id, days=payout.days,
+                  amount=payout.amount)
+            db.delete(payout)
+            commit(db)
+            emit((group.active_ids(), {"type": "refresh"}))
+        return decisions_json(db, group, user)
 
     @app.get("/reports")
     def older_reports(scope: Literal["mine", "group"] = "mine", before: date | None = None,
@@ -324,10 +622,16 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     @app.post("/reports")
     def draft(body: s.ReportInput, user: User = Depends(active_user),
               db: Session = Depends(get_db)):
-        """Creates or updates today's draft. A retry with the same operation_id is safe."""
+        """Creates or updates today's draft. A retry with the same operation_id is safe.
+
+        With `day` the draft is for a missed study day that can still be made up."""
         # Serialize one person's writes; two phones cannot create two reports for a day.
         db.execute(select(User.id).where(User.id == user.id).with_for_update())
-        today = current_date(settings).isoformat()
+        now_day = current_date(settings)
+        late = body.day is not None and body.day != now_day
+        if late and not can_fix(user, body.day, now_day):
+            raise HTTPException(409, "Этот день уже нельзя сдать.")
+        today = (body.day if late else now_day).isoformat()
         operation_id = str(body.operation_id)
         report = db.scalar(select(Report).where(
             Report.author_id == user.id, Report.operation_id == operation_id))
@@ -336,7 +640,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
             return report_detail(db, group_of(db, user), report, user)
         if report is None:
             if published_on(db, user.id, today):
-                raise HTTPException(409, "Отчёт за сегодня уже отправлен.")
+                raise HTTPException(409, "Отчёт за этот день уже отправлен.")
             report = db.scalar(select(Report).where(
                 Report.author_id == user.id, Report.status == "draft").with_for_update())
             if report is None:
@@ -351,6 +655,7 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
                     db.delete(item)
                 report.operation_id = operation_id
         report.text, report.minutes, report.learning_date = body.text, body.minutes, today
+        report.late = late
         commit(db)
         remove_files(stale)
         return report_detail(db, group_of(db, user), report, user)
@@ -475,10 +780,22 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         group = group_of(db, user)
         if report.status == "published":
             return report_detail(db, group, report, user)
-        today = current_date(settings).isoformat()
+        now_day = current_date(settings)
+        # A late draft keeps its missed day while that day can still be made up.
+        late = report.late and can_fix(user, date.fromisoformat(report.learning_date), now_day)
+        today = report.learning_date if late else now_day.isoformat()
         if published_on(db, user.id, today, except_id=report.id):
-            raise HTTPException(409, "Отчёт за сегодня уже отправлен.")
+            raise HTTPException(409, "Отчёт за этот день уже отправлен.")
         report.status, report.published_at, report.learning_date = "published", now(), today
+        report.late = late
+        # The report answers the plan's topic for its day; the title stays even if the plan changes.
+        step = plans.step_today(db, group, user, date.fromisoformat(today) if late else None)
+        if step:
+            report.topic_id, report.topic_title = step["id"], f'{step["stage"]} · {step["title"]}'
+        if late:  # the report replaces a request not to count the day
+            for excuse in db.scalars(select(Excuse).where(
+                    Excuse.user_id == user.id, Excuse.day == today)):
+                db.delete(excuse)
         report.scale = scale_of(user)
         reviewers = [member for member in group.active_ids() if member != user.id]
         for member in reviewers:
