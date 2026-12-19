@@ -684,3 +684,224 @@ def test_admin_decisions_board(scenario):
     board = client.get("/decisions", headers=admin["headers"]).json()
     assert board["month_total"] == 900 and board["pending_count"] == 1
     assert client.get("/decisions", headers=vanya["headers"]).status_code == 403
+
+
+def test_payouts_for_a_month_or_for_picked_days(scenario):
+    client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
+    reports = []
+    for amount in (400, 300, 500):            # 7, 8 and 9 December
+        reports.append(scenario["publish"]())
+        scenario["decide"](reports[-1], amount)
+        scenario["next_day"]()
+    waiting = scenario["publish"]()           # 10 December: no decision yet, nothing to pay
+
+    def pay(days, person=admin, expect=200):
+        response = client.post("/payouts", json={"user_id": vanya["id"], "days": days},
+                               headers=person["headers"])
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    def board():
+        return client.get("/decisions", headers=admin["headers"]).json()["statements"]
+
+    def mine():
+        return client.get("/feed", headers=vanya["headers"]).json()["statements"]
+
+    assert [(m["month"], m["open"], m["earned"], m["paid"], m["due"]) for m in mine()] == [
+        ("2026-12", True, 1200, 0, 1200)]
+    assert client.get("/feed", headers=admin["headers"]).json()["statements"] == []
+    # The running month can be paid too, day by day.
+    month = board()[0]
+    assert (month["month"], month["open"], month["total"], month["left"]) == (
+        "2026-12", True, 1200, 1200)
+    assert [(d["date"], d["day"], d["due"]) for d in month["rows"][0]["days"]] == [
+        ("2026-12-07", 7, 400), ("2026-12-08", 8, 300), ("2026-12-09", 9, 500)]
+    pay(["2026-12-07"], ira, expect=403)
+    pay([], expect=422)
+    row = pay(["2026-12-07", "2026-12-09", "2026-12-10"])["statements"][0]["rows"][0]
+    assert (row["paid"], row["due"], [d["day"] for d in row["days"]]) == (900, 300, [8])
+    assert row["paid_on"]  # stamped with the real clock, not the scenario's
+    assert pay(["2026-12-07"])["statements"][0]["left"] == 300  # paying twice pays nothing
+    card = client.get(f'/reports/{reports[0]["id"]}', headers=vanya["headers"]).json()
+    assert card["paid"] and not client.get(
+        f'/reports/{reports[1]["id"]}', headers=vanya["headers"]).json()["paid"]
+    assert not waiting["paid"]
+    # A decision raised after its day was paid leaves the difference to pay.
+    scenario["decide"](reports[0], 500)
+    row = board()[0]["rows"][0]
+    assert (row["due"], [(d["day"], d["due"]) for d in row["days"]]) == (400, [(7, 100), (8, 300)])
+    # The whole month at once is just all of its unpaid days.
+    done = pay([d["date"] for d in row["days"]])["statements"]
+    assert done == [] and mine()[0] | {"paid_on": 0} == {
+        "month": "2026-12", "title": "Декабрь 2026", "open": True, "reports": 4,
+        "earned": 1300, "paid": 1300, "due": 0, "paid_on": 0}
+    scenario["next_day"](30)
+    assert [(s["month"], s["left"]) for s in board()] == [("2026-12", 0)]
+    with Session(scenario["engine"]) as db:
+        assert db.scalar(select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.action == "payout")) == 2
+    # A payout marked by mistake is taken back: exactly what it covered is owed again.
+    first, second = sorted(board()[0]["rows"][0]["payouts"], key=lambda p: -p["amount"])
+    assert (first["amount"], first["days"], second["amount"]) == (900, 3, 400)
+    assert client.delete(f'/payouts/{second["id"]}', headers=ira["headers"]).status_code == 403
+    row = client.delete(f'/payouts/{second["id"]}',
+                        headers=admin["headers"]).json()["statements"][0]["rows"][0]
+    assert (row["paid"], [(d["day"], d["due"]) for d in row["days"]], len(row["payouts"])) == (
+        900, [(7, 100), (8, 300)], 1)
+    client.delete(f'/payouts/{second["id"]}', headers=admin["headers"])   # twice changes nothing
+    row = client.delete(f'/payouts/{first["id"]}',
+                        headers=admin["headers"]).json()["statements"][0]["rows"][0]
+    assert (row["paid"], row["due"], row["paid_on"], row["payouts"]) == (0, 1300, None, [])
+    assert not client.get(f'/reports/{reports[0]["id"]}', headers=vanya["headers"]).json()["paid"]
+
+
+def test_a_missed_day_can_be_made_up_or_excused(scenario):
+    client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
+    scenario["publish"]()                     # Monday
+    scenario["next_day"](2)                   # Wednesday: Tuesday was missed
+
+    def feed():
+        return client.get("/feed", headers=vanya["headers"]).json()
+
+    missed = feed()["missed"]
+    assert [(m["date"], m["can_fix"], m["excuse"]) for m in missed] == [("2026-12-08", True, None)]
+    assert missed[0]["fix_until"] == "10 декабря" and feed()["streak"] == 0
+    asked = client.post("/excuses", json={"day": "2026-12-08", "reason": "Болел"},
+                        headers=vanya["headers"])
+    assert asked.status_code == 200, asked.text
+    assert asked.json()["missed"][0]["excuse"]["status"] == "pending"
+    assert not asked.json()["missed"][0]["can_fix"]
+    assert client.post("/excuses", json={"day": "2026-12-01", "reason": "давно"},
+                       headers=vanya["headers"]).status_code == 409
+    waiting = client.get("/decisions", headers=admin["headers"]).json()["excuses"]
+    assert [(e["user"]["short_name"], e["date"], e["reason"]) for e in waiting] == [
+        ("Ваня", "2026-12-08", "Болел")]
+    answer = f'/excuses/{waiting[0]["id"]}/decision'
+    assert client.post(answer, json={"approve": True}, headers=ira["headers"]).status_code == 403
+    done = client.post(answer, json={"approve": True}, headers=admin["headers"])
+    assert done.status_code == 200 and done.json()["excuses"] == []
+    # The excused day is as good as a day off: the streak goes through it.
+    assert feed()["streak"] == 1 and feed()["missed"][0]["excuse"]["status"] == "approved"
+    scenario["next_day"]()                    # Thursday: Wednesday was missed too
+    late = client.post("/reports", json={"operation_id": str(uuid4()), "text": "SQL, поздно",
+                                         "minutes": 60, "day": "2026-12-09"},
+                       headers=vanya["headers"])
+    assert late.status_code == 200, late.text
+    sent = client.post(f'/reports/{late.json()["id"]}/publish', headers=vanya["headers"]).json()
+    assert sent["date"] == "2026-12-09" and sent["late"] and feed()["streak"] == 2
+    assert [m["date"] for m in feed()["missed"]] == ["2026-12-08"]
+    # Today's report is still an ordinary one, and an old day cannot be made up.
+    today = scenario["publish"](vanya, content="Сегодня")
+    assert today["date"] == "2026-12-10" and not today["late"] and feed()["streak"] == 3
+    assert client.post("/reports", json={"operation_id": str(uuid4()), "text": "давно",
+                                         "day": "2026-12-01"},
+                       headers=vanya["headers"]).status_code == 409
+    rating = client.get("/rating?period=week", headers=vanya["headers"]).json()["hero"]
+    assert rating["days"] == 3 and rating["days_possible"] == 3
+
+
+def test_a_plan_follows_what_really_happened(scenario):
+    client, admin, vanya, ira = (scenario[k] for k in ("client", "admin", "vanya", "ira"))
+    mine = f'/users/{vanya["id"]}/plan'
+
+    def call(method, path, body=None, person=admin, expect=200):
+        response = client.request(method, path, json=body, headers=person["headers"])
+        assert response.status_code == expect, response.text
+        return response.json()
+
+    def plan():
+        return call("GET", "/plan", person=vanya)
+
+    assert plan()["exists"] is False
+    call("PUT", mine, {"title": "DevOps", "start_date": "2026-12-07"}, person=ira, expect=403)
+    made = call("PUT", mine, {"title": "DevOps", "goal": "Работа", "start_date": "2026-12-07"})
+    assert made["exists"] and made["stages"] == [] and made["can_edit"]
+    call("POST", f'/plans/{made["id"]}/stages', {"title": "Linux"})
+    stages = call("POST", f'/plans/{made["id"]}/stages', {"title": "Docker"})["stages"]
+    linux, docker = stages[0]["id"], stages[1]["id"]
+    call("POST", f"/plan-stages/{linux}/topics", {"title": "Терминал", "days": 2, "task": "30 команд"})
+    call("POST", f"/plan-stages/{linux}/topics", {"title": "Права"})
+    call("POST", f"/plan-stages/{docker}/topics", {"title": "Образы", "days": 2})
+    full = call("POST", f"/plan-stages/{docker}/topics", {"title": "Сети"})
+    assert (full["total_days"], full["done_days"], full["lag_days"]) == (6, 0, 0)
+    # Six study days from Monday the 7th, five a week: the last is Monday the 14th.
+    assert (full["baseline"], full["finish"]) == ("2026-12-14", "2026-12-14")
+    assert (full["today"]["title"], full["today"]["part"], full["today"]["done"]) == (
+        "Терминал", 1, False)
+    assert [(u["date"], u["title"], u["part"]) for u in full["upcoming"][:2]] == [
+        ("2026-12-08", "Терминал", 2), ("2026-12-09", "Права", 1)]
+    assert plan()["can_edit"] is False and call("GET", mine, person=ira)["title"] == "DevOps"
+
+    report = scenario["publish"]()            # Monday: the report answers the day's topic
+    assert report["topic"] == "Linux · Терминал"
+    assert plan()["today"]["done"] and plan()["done_days"] == 1
+    scenario["next_day"](2)                   # Wednesday: Tuesday was missed
+    late = plan()
+    assert (late["lag_days"], late["finish"], late["missed"]) == (1, "2026-12-15", 1)
+    assert [(s["kind"], s["days"], s["start"]) for s in late["shifts"]] == [
+        ("missed", 1, "2026-12-08")]
+    assert (late["today"]["title"], late["today"]["part"]) == ("Терминал", 2)
+    assert [(d["label"], d["kind"], d["rel"], d.get("title"), d.get("stage")) for d in late["days"][:6]] == [
+        ("пн 7 дек", "done", "", "Терминал", "Linux"), ("вт 8 дек", "missed", "", None, None),
+        ("ср 9 дек", "todo", "сегодня", "Терминал", "Linux"), ("чт 10 дек", "todo", "завтра", "Права", "Linux"),
+        ("пт 11 дек", "todo", "", "Образы", "Docker"), ("сб–вс", "off", "", None, None)]
+    # Made up within two days: the plan is back where it was.
+    fixed = call("POST", "/reports", {"operation_id": str(uuid4()), "text": "Терминал, часть 2",
+                                      "minutes": 60, "day": "2026-12-08"}, person=vanya)
+    sent = call("POST", f'/reports/{fixed["id"]}/publish', person=vanya)
+    assert sent["topic"] == "Linux · Терминал"
+    back = plan()
+    assert (back["lag_days"], back["shifts"], back["today"]["title"]) == (0, [], "Права")
+    assert [t["state"] for t in back["stages"][0]["topics"]] == ["done", "current"]
+
+    # A pause of two study days from Thursday: nothing is expected, the finish moves.
+    paused = call("POST", f'/plans/{made["id"]}/pauses',
+                  {"day": "2026-12-10", "days": 2, "reason": "Экзамены"})
+    assert (paused["finish"], paused["lag_days"]) == ("2026-12-16", 2)
+    scenario["publish"]()                     # Wednesday: «Права»
+    scenario["next_day"](3)                   # Saturday: Thu and Fri were the pause
+    rest = plan()
+    assert [(s["kind"], s["days"], s["words"]) for s in rest["shifts"]] == [
+        ("pause", 2, "Экзамены")]
+    assert (rest["paused"], rest["missed"], rest["today"]) == (2, 0, None)
+    # Studying on a day off pulls the plan a day closer.
+    assert scenario["publish"]()["topic"] == "Docker · Образы"
+    scenario["next_day"](2)                   # Monday
+    ahead = plan()
+    assert (ahead["lag_days"], ahead["extra"], ahead["finish"]) == (1, 1, "2026-12-15")
+    assert ahead["shifts"][0]["days"] == -1
+    call("DELETE", f'/plan-pauses/{ahead["pauses"][0]["id"]}')
+    # Without the pause those two days are plain misses: the dates stay, the reason changes.
+    assert (plan()["missed"], plan()["paused"], plan()["finish"]) == (2, 0, "2026-12-15")
+
+    # The editor: length, order, skipping, moving between stages, removing.
+    topics = {t["title"]: t["id"] for stage in plan()["stages"] for t in stage["topics"]}
+    longer = call("PATCH", f'/plan-topics/{topics["Сети"]}', {"days": 3, "links": ["https://docs.docker.com"]})
+    assert (longer["total_days"], longer["finish"]) == (8, "2026-12-17")
+    skipped = call("PATCH", f'/plan-topics/{topics["Сети"]}', {"skipped": True})
+    assert (skipped["total_days"], skipped["finish"]) == (5, "2026-12-14")
+    assert skipped["stages"][1]["topics"][1]["state"] == "skipped"
+    moved = call("PATCH", f'/plan-topics/{topics["Сети"]}', {"skipped": False, "move": -1})
+    assert [t["title"] for t in moved["stages"][1]["topics"]] == ["Сети", "Образы"]
+    across = call("PATCH", f'/plan-topics/{topics["Сети"]}', {"stage_id": linux})
+    assert [t["title"] for t in across["stages"][0]["topics"]] == ["Терминал", "Права", "Сети"]
+    swapped = call("PATCH", f"/plan-stages/{docker}", {"move": -1, "title": "Контейнеры"})
+    assert [s["title"] for s in swapped["stages"]] == ["Контейнеры", "Linux"]
+    call("PATCH", f'/plan-topics/{topics["Сети"]}', {"skipped": True}, person=ira, expect=403)
+    gone = call("DELETE", f'/plan-topics/{topics["Сети"]}')
+    assert gone["total_days"] == 5
+    assert [s["title"] for s in call("DELETE", f"/plan-stages/{docker}")["stages"]] == ["Linux"]
+
+    # Everyone's plans in one list; the ready road and a copy of someone's plan.
+    board = call("GET", "/plans", person=ira)["rows"]
+    assert board[0]["user"]["short_name"] == "Ваня" and board[0]["finish"]
+    assert {(r["user"]["short_name"], r["exists"]) for r in board} == {
+        ("Ваня", True), ("Влад", False), ("Ира", False)}
+    own = call("PUT", f'/users/{admin["id"]}/plan',
+               {"title": "DevOps", "start_date": "2026-12-14", "template": "devops"})
+    assert len(own["stages"]) == 12 and own["total_days"] > 150 and own["is_mine"]
+    assert own["today"]["stage"] == "Linux" and own["finish"] > "2027-07"
+    twin = call("PUT", f'/users/{ira["id"]}/plan',
+                {"title": "Как у Вани", "start_date": "2026-12-14", "copy_from": vanya["id"]})
+    assert [s["title"] for s in twin["stages"]] == ["Linux"] and twin["done_days"] == 0
+    assert call("DELETE", f'/users/{ira["id"]}/plan')["exists"] is False

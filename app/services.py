@@ -14,6 +14,8 @@ from .models import (
     AuditEvent,
     ChatRead,
     Decision,
+    Excuse,
+    Payout,
     Report,
     ReportMessage,
     Review,
@@ -300,6 +302,7 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
                 "value": my_review.value, "comment": my_review.comment},
             "can_review": can_review,
             "final_amount": decision.amount if decision else None,
+            "paid": bool(decision and decision.amount and decision.paid >= decision.amount),
             "avg_score": half_up(average, 1) if report.scale == "score" and mine and not hidden
             else None,
             "avg_amount": half_up(average) if report.scale == "money" and mine and not hidden
@@ -308,6 +311,8 @@ def report_cards(db: Session, group: Group, reports: list[Report], viewer: User,
                               full=detail),
             # The author may still fix a report while its result is not final.
             "edited_at": report.edited_at,
+            "late": report.late,
+            "topic": report.topic_title,
             "can_edit": (report.author_id == viewer.id and report.status == "published"
                          and state == "reviewing"),
         }
@@ -390,8 +395,23 @@ def first_report_days(db: Session, group_id: int) -> dict[str, date]:
         .group_by(Report.author_id))}
 
 
+FIX_DAYS = 2  # how long a missed day can still be made up or excused
+
+
+def excused_days(db: Session, group_id: int, user_id: str | None = None) -> dict[str, set[date]]:
+    """Study days the admin agreed not to count, per person."""
+    query = select(Excuse.user_id, Excuse.day).where(
+        Excuse.group_id == group_id, Excuse.status == "approved")
+    if user_id:
+        query = query.where(Excuse.user_id == user_id)
+    off: dict[str, set[date]] = defaultdict(set)
+    for person, day in db.execute(query):
+        off[person].add(date.fromisoformat(day))
+    return off
+
+
 def summarize(user: User, days: dict[date, Day], start: date | None, end: date, today: date,
-              settings, began: date | None) -> dict:
+              settings, began: date | None, off: set[date] = frozenset()) -> dict:
     """Share of the possible maximum between start and end.
 
     A study day without a report counts as zero. A day whose result is not known yet
@@ -420,7 +440,7 @@ def summarize(user: User, days: dict[date, Day], start: date | None, end: date, 
                     decided += 1
                 else:
                     scores.append(item.average)
-        elif study_day:
+        elif study_day and day not in off:  # an excused day is as good as a day off
             possible += 1
             if day < today:  # today is not missed until it is over
                 counted += 1
@@ -457,9 +477,10 @@ def strip(days: dict[date, Day], start: date, end: date, daily_max: int) -> list
 
 
 def hero(user: User, days: dict[date, Day], period: str, today: date, settings,
-         place: int, members: int, label: str, began: date | None) -> dict:
+         place: int, members: int, label: str, began: date | None,
+         off: set[date] = frozenset()) -> dict:
     start, end = period_bounds(period, today)
-    data = summarize(user, days, start, end, today, settings, began)
+    data = summarize(user, days, start, end, today, settings, began, off)
     cells, caption = [], ""
     if period == "week":
         cells = strip(days, start, end, settings.daily_max)
@@ -476,12 +497,13 @@ def ranking(db: Session, group: Group, period: str, today: date) -> list[dict]:
     start, end = period_bounds(period, today)
     days = load_days(db, group.group_id, start, end)
     began = first_report_days(db, group.group_id)
+    off = excused_days(db, group.group_id)
     rows = []
     for user in group.active:
         data = summarize(user, days.get(user.id, {}), start, end, today, group.settings,
-                         began.get(user.id))
+                         began.get(user.id), off[user.id])
         rows.append({"user": group.brief(user.id), **data, "_days": days.get(user.id, {}),
-                     "_began": began.get(user.id)})
+                     "_began": began.get(user.id), "_off": off[user.id]})
     rows.sort(key=lambda row: (-row["percent"], -row["days"], row["user"]["name"]))
     for index, row in enumerate(rows, 1):
         row["place"] = index
@@ -500,19 +522,20 @@ def rating_json(db: Session, group: Group, viewer: User, period: str) -> dict:
     return {
         "period": period, "title": title,
         "hero": hero(viewer, mine["_days"], period, today, settings, mine["place"], len(rows),
-                     label, mine["_began"]),
+                     label, mine["_began"], mine["_off"]),
         "rows": [{key: value for key, value in row.items() if not key.startswith("_")}
                  | {"is_me": row["user"]["id"] == viewer.id} for row in rows],
     }
 
 
-def streak(user: User, days: dict[date, Day], today: date) -> int:
-    """Study days in a row with a report. Days off neither add to the streak nor break it."""
+def streak(user: User, days: dict[date, Day], today: date,
+           off: set[date] = frozenset()) -> int:
+    """Study days in a row with a report. Days off and excused days neither add nor break."""
     count, day = 0, today
     for _ in range(730):
         if day in days:
             count += 1
-        elif day != today and day.weekday() in user.weekdays:
+        elif day != today and day.weekday() in user.weekdays and day not in off:
             break
         elif day < min(days, default=today):
             break
@@ -526,6 +549,7 @@ def profile_json(db: Session, group: Group, viewer: User, target: User) -> dict:
     rows = ranking(db, group, "month", today)
     row = next((item for item in rows if item["user"]["id"] == target.id), None)
     all_days = load_days(db, target.group_id, author_id=target.id).get(target.id, {})
+    off = excused_days(db, target.group_id, target.id)[target.id]
     month_start, _ = period_bounds("month", today)
     month_days = {day: item for day, item in all_days.items() if day >= month_start}
     best = None
@@ -542,8 +566,8 @@ def profile_json(db: Session, group: Group, viewer: User, target: User) -> dict:
         "user": group.brief(target.id),
         "hero": hero(target, month_days, "month", today, settings,
                      row["place"] if row else 0, len(rows), MONTHS[today.month - 1].capitalize(),
-                     min(all_days, default=None)),
-        "streak": streak(target, all_days, today),
+                     min(all_days, default=None), off),
+        "streak": streak(target, all_days, today, off),
         "best": best,
         "reports_total": len(all_days),
         "reports": report_cards(db, group, reports, viewer),
@@ -573,17 +597,153 @@ def feed_json(db: Session, group: Group, viewer: User) -> dict:
     mine = next((report for report in reports if report.author_id == viewer.id
                  and report.learning_date == today.isoformat()), None)
     own_days = load_days(db, viewer.group_id, author_id=viewer.id).get(viewer.id, {})
+    off = excused_days(db, viewer.group_id, viewer.id)[viewer.id]
     return {
         "today": {"date": today.isoformat(), "label": f"Сегодня, {day_month(today)}",
                   "deadline": "23:59", "study_day": today.weekday() in viewer.weekdays,
                   "my_report": cards[mine.id] if mine else None},
-        "streak": streak(viewer, own_days, today),
+        "streak": streak(viewer, own_days, today, off),
+        "missed": missed_json(db, viewer, own_days, today, since),
+        "statements": own_statements(db, group, viewer, today),
         "chats": unread_chats(db, group, viewer),
         "to_review": [cards[report.id] for report in queue],
         "sections": sections,
         # Where the feed stops: older reports are read from /reports, page by page.
         "since": since.isoformat(),
     }
+
+
+def can_fix(user: User, day: date, today: date) -> bool:
+    """A missed study day can be made up or excused for a couple of days after it."""
+    return (today - timedelta(days=FIX_DAYS) <= day < today) and day.weekday() in user.weekdays
+
+
+def missed_json(db: Session, viewer: User, days: dict[date, Day], today: date,
+                since: date) -> list[dict]:
+    """The viewer's study days without a report inside the feed's two weeks, newest first."""
+    began = min(days, default=None)
+    if began is None:
+        return []
+    asked = {item.day: item for item in db.scalars(select(Excuse).where(
+        Excuse.user_id == viewer.id, Excuse.day >= since.isoformat()))}
+    out = []
+    day = today - timedelta(days=1)
+    while day >= max(since, began):
+        if day not in days and day.weekday() in viewer.weekdays:
+            excuse = asked.get(day.isoformat())
+            label = "Вчера" if day == today - timedelta(days=1) else day_month(day).capitalize()
+            open_ = can_fix(viewer, day, today) and (excuse is None or excuse.status == "pending")
+            out.append({
+                "date": day.isoformat(), "label": f"{label}, {day_month(day)}"
+                if label == "Вчера" else label,
+                "can_fix": open_ and excuse is None,
+                "fix_until": day_month(day + timedelta(days=FIX_DAYS)) if open_ else None,
+                "excuse": None if excuse is None else {
+                    "id": excuse.id, "status": excuse.status, "reason": excuse.reason},
+            })
+        day -= timedelta(days=1)
+    return out
+
+
+def month_of(day: date) -> str:
+    return day.isoformat()[:7]
+
+
+def month_title(month: str) -> str:
+    year, number = month.split("-")
+    return f"{MONTHS[int(number) - 1].capitalize()} {year}"
+
+
+def month_money(db: Session, group_id: int, user_id: str | None = None) -> dict:
+    """(user, month) -> reports, approved sum, what has been handed over, and the unpaid days."""
+    query = (select(Report.author_id, Report.learning_date, Decision.amount, Decision.paid,
+                    Decision.paid_at)
+             .outerjoin(Decision, Decision.report_id == Report.id)
+             .where(Report.group_id == group_id, Report.status == "published",
+                    Report.scale == "money").order_by(Report.learning_date))
+    if user_id:
+        query = query.where(Report.author_id == user_id)
+    months: dict = {}
+    for person, day, amount, paid, at in db.execute(query):
+        row = months.setdefault((person, day[:7]), {
+            "reports": 0, "earned": 0, "paid": 0, "at": None, "days": []})
+        row["reports"] += 1
+        if amount is None:
+            continue
+        row["earned"] += amount
+        row["paid"] += min(paid, amount)
+        if at and (row["at"] is None or at > row["at"]):
+            row["at"] = at
+        if amount > paid:
+            row["days"].append({"date": day, "day": int(day[8:]), "due": amount - paid})
+    return months
+
+
+def statement_row(months: dict, key, zone, days: bool = False) -> dict:
+    row = months.get(key) or {"reports": 0, "earned": 0, "paid": 0, "at": None, "days": []}
+    out = {
+        "reports": row["reports"], "earned": row["earned"], "paid": row["paid"],
+        "due": row["earned"] - row["paid"],
+        "paid_on": day_month(datetime.fromtimestamp(row["at"], zone).date())
+        if row["at"] else None,
+    }
+    return out | {"days": row["days"]} if days else out
+
+
+def own_statements(db: Session, group: Group, viewer: User, today: date) -> list[dict]:
+    """A friend's months, newest first: what was approved and whether it has been paid."""
+    if scale_of(viewer) != "money":
+        return []
+    money = month_money(db, viewer.group_id, viewer.id)
+    zone = ZoneInfo(group.settings.group_timezone)
+    current = month_of(today)
+    months = sorted({key for _, key in money} | {current}, reverse=True)[:12]
+    return [{"month": key, "title": month_title(key), "open": key == current,
+             **statement_row(money, (viewer.id, key), zone)}
+            for key in months if key == current or money.get((viewer.id, key), {}).get("earned")]
+
+
+def group_statements(db: Session, group: Group, today: date) -> list[dict]:
+    """Months the admin pays for: every month with money still owed, and the last finished one.
+
+    The running month is here too once something in it is approved: a week or single days
+    can be paid without waiting for the month to end."""
+    money = month_money(db, group.group_id)
+    zone = ZoneInfo(group.settings.group_timezone)
+    current = month_of(today)
+    keys = sorted({key for _, key in money}, reverse=True)
+    last_finished = next((key for key in keys if key < current), None)
+    # What was handed over, by person and month, newest first: each can be taken back.
+    paid = defaultdict(list)
+    for item in db.scalars(select(Payout).where(Payout.group_id == group.group_id)
+                           .order_by(Payout.created_at.desc())):
+        days = item.days or []
+        entry = {"id": item.id, "amount": item.amount, "days": len(days),
+                 "on": day_month(datetime.fromtimestamp(item.created_at, zone).date())}
+        for month in sorted({day[:7] for day in days} or {item.month}):
+            paid[(item.user_id, month)].append(entry)
+    out = []
+    for key in keys:
+        rows = [{"user": group.brief(person), "payouts": paid[(person, key)],
+                 **statement_row(money, (person, key), zone, True)}
+                for person, month in money if month == key]
+        rows = sorted((row for row in rows if row["earned"]),
+                      key=lambda row: (-row["earned"], row["user"]["name"]))
+        left = sum(row["due"] for row in rows)
+        if rows and (left or key == last_finished):
+            out.append({"month": key, "title": month_title(key), "open": key == current,
+                        "rows": rows, "total": sum(row["earned"] for row in rows), "left": left})
+    return out
+
+
+def excuses_json(db: Session, group: Group) -> list[dict]:
+    """Requests not to count a missed day that still wait for the admin."""
+    items = db.scalars(select(Excuse).where(
+        Excuse.group_id == group.group_id, Excuse.status == "pending")
+        .order_by(Excuse.created_at))
+    return [{"id": item.id, "user": group.brief(item.user_id), "date": item.day,
+             "label": day_month(date.fromisoformat(item.day)), "reason": item.reason}
+            for item in items]
 
 
 ARCHIVE_DAYS = 14
@@ -656,4 +816,6 @@ def decisions_json(db: Session, group: Group, viewer: User) -> dict:
         "decided_count": decided or 0,
         "pending": report_cards(db, group, pending, viewer),
         "by_person": by_person,
+        "excuses": excuses_json(db, group),
+        "statements": group_statements(db, group, today),
     }

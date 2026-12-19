@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -48,6 +49,66 @@ class ReportInput(Input):
     operation_id: UUID
     text: str = Field(min_length=1, max_length=10000)
     minutes: int | None = Field(default=None, ge=1, le=1440)
+    # A missed study day this report is written for, late; today when absent.
+    day: date | None = None
+
+
+class PlanInput(Input):
+    title: str = Field(min_length=1, max_length=120)
+    goal: str = Field(default="", max_length=300)
+    start_date: date
+    # How to fill a plan that is still empty: the ready DevOps road, or someone else's plan.
+    template: Literal["devops", "frontend", "qa", "python"] | None = None
+    copy_from: UUID | None = None
+
+
+class StageInput(Input):
+    title: str = Field(min_length=1, max_length=120)
+
+
+class StageEdit(Input):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    move: Literal[-1, 1] | None = None
+
+
+class TopicInput(Input):
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=5000)
+    task: str = Field(default="", max_length=5000)
+    links: list[str] = Field(default_factory=list, max_length=10)
+    days: int = Field(default=1, ge=1, le=60)
+
+
+class TopicEdit(Input):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    body: str | None = Field(default=None, max_length=5000)
+    task: str | None = Field(default=None, max_length=5000)
+    links: list[str] | None = Field(default=None, max_length=10)
+    days: int | None = Field(default=None, ge=1, le=60)
+    skipped: bool | None = None
+    move: Literal[-1, 1] | None = None
+    stage_id: UUID | None = None
+
+
+class PauseInput(Input):
+    day: date
+    days: int = Field(ge=1, le=120)
+    reason: str = Field(default="", max_length=200)
+
+
+class ExcuseInput(Input):
+    day: date
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class ExcuseDecision(Input):
+    approve: bool
+
+
+class PayoutInput(Input):
+    user_id: UUID
+    # The days being paid for: a whole month's worth, a week, or the ones picked by hand.
+    days: list[date] = Field(min_length=1, max_length=366)
 
 
 class ReportEdit(Input):

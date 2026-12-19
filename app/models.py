@@ -73,6 +73,11 @@ class Report(Base):
     published_at: Mapped[int | None] = mapped_column(BigInteger)
     # Set when the author changes a report the group has already seen.
     edited_at: Mapped[int | None] = mapped_column(BigInteger)
+    # Written after its day was over, for a study day that had been missed.
+    late: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # The plan topic the day was about, as the plan stood when the report was sent.
+    topic_id: Mapped[str | None] = mapped_column(String(36))
+    topic_title: Mapped[str | None] = mapped_column(String(200))
 
 
 class Attachment(Base):
@@ -142,6 +147,82 @@ class Decision(Base):
     review_snapshot: Mapped[list] = mapped_column(JSON)
     self_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+    # How much of the amount the admin has already handed over, and when.
+    paid: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    paid_at: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class Payout(Base):
+    """A record of money handed over: for which days, how much. The days' decisions hold the state."""
+    __tablename__ = "payouts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    group_id: Mapped[int] = mapped_column(default=1, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    month: Mapped[str | None] = mapped_column(String(7))  # unused since payouts go by days
+    days: Mapped[list | None] = mapped_column(JSON)
+    # decision id -> the sum this payout covered; what is taken back when the payout is undone
+    parts: Mapped[dict | None] = mapped_column(JSON)
+    amount: Mapped[int] = mapped_column(Integer)
+    paid_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+
+
+class Excuse(Base):
+    """A missed study day its owner asks not to count; the admin says yes or no."""
+    __tablename__ = "excuses"
+    __table_args__ = (UniqueConstraint("user_id", "day"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    group_id: Mapped[int] = mapped_column(default=1, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    day: Mapped[str] = mapped_column(String(10))
+    reason: Mapped[str] = mapped_column(String(300))
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # approved, rejected
+    decided_by: Mapped[str | None] = mapped_column(String(36))
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+
+
+class Plan(Base):
+    """One person's road to the job: stages of topics. Dates are worked out, never stored."""
+    __tablename__ = "study_plans"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    group_id: Mapped[int] = mapped_column(default=1, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True)
+    title: Mapped[str] = mapped_column(String(120))
+    goal: Mapped[str] = mapped_column(String(300), default="")
+    start_date: Mapped[str] = mapped_column(String(10))
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+
+
+class PlanStage(Base):
+    __tablename__ = "plan_stages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("study_plans.id"), index=True)
+    title: Mapped[str] = mapped_column(String(120))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class PlanTopic(Base):
+    __tablename__ = "plan_topics"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("study_plans.id"), index=True)
+    stage_id: Mapped[str] = mapped_column(ForeignKey("plan_stages.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text, default="")   # what to learn
+    task: Mapped[str] = mapped_column(Text, default="")   # what to do to prove it
+    links: Mapped[list] = mapped_column(JSON, default=list)
+    days: Mapped[int] = mapped_column(Integer, default=1)  # study days the topic takes
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class PlanPause(Base):
+    """Study days the admin takes out of a plan ahead of time: a holiday, an exam week."""
+    __tablename__ = "plan_pauses"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("study_plans.id"), index=True)
+    day: Mapped[str] = mapped_column(String(10))
+    days: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(200), default="")
 
 
 class AuditEvent(Base):
