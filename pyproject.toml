@@ -9,7 +9,12 @@ dependencies = [
   "pydantic-settings>=2.7,<3", "google-auth>=2.38,<3", "requests>=2.32,<3",
   "python-multipart>=0.0.20,<1", "pillow>=11.1,<13",
   "redis>=6,<8", "cachecontrol>=0.14,<1",
+  "claude-agent-sdk>=0.2.190", "openai>=1.100,<3", "anyio>=4,<5",
 ]
+
+[project.optional-dependencies]
+# Speech to text on a developer's Mac, without a cloud key.
+local-whisper = ["mlx-whisper>=0.4,<1; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [dependency-groups]
 dev = ["pytest>=8.3,<10", "httpx>=0.28,<1", "ruff>=0.11,<1"]
