@@ -30,6 +30,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from . import assistant, voice
 from . import plan as plans
 from . import schemas as s
 from .auth import active_user, admin_user, identity, issue_session, session_user
@@ -222,7 +223,54 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
     @app.get("/config")
     def config():
         return {"google_client_id": settings.google_client_id, "demo_mode": settings.demo_mode,
-                "daily_max": settings.daily_max, "amount_step": settings.amount_step}
+                "daily_max": settings.daily_max, "amount_step": settings.amount_step,
+                "assistant": assistant.configured(), "voice": voice.configured()}
+
+    # ---- the assistant -----------------------------------------------------------------
+
+    asked = defaultdict(deque)
+
+    def not_too_often(user: User, limit: int = 40):
+        """One person's questions and dictations: a handful a minute is plenty for a human."""
+        stamp, queue = time.monotonic(), asked[user.id]
+        while queue and queue[0] < stamp - 600:
+            queue.popleft()
+        if len(queue) >= limit:
+            raise HTTPException(429, "Слишком часто. Попробуй через пару минут.")
+        queue.append(stamp)
+
+    @app.post("/assistant")
+    async def ask_assistant(body: s.AssistantRequest, user: User = Depends(active_user)):
+        """Claude's answer: words, cards to look at, and changes that wait for the check mark.
+
+        Nothing is changed here; the phone saves each change through the ordinary API."""
+        if body.messages[-1].role != "user":
+            raise HTTPException(422, "Последним должно быть сообщение пользователя.")
+        if not assistant.configured():
+            raise HTTPException(503, "Помощник ещё не подключён.")
+        not_too_often(user)
+        try:
+            return await assistant.reply(engine, settings, user,
+                                         [m.model_dump() for m in body.messages], body.context)
+        except assistant.AssistantFailed:
+            raise HTTPException(502, "Помощник не ответил. Попробуй ещё раз.") from None
+
+    @app.post("/voice")
+    def hear(file: UploadFile = File(...), user: User = Depends(active_user)):
+        """What was said, as text. The recording is not kept."""
+        if not voice.configured():
+            raise HTTPException(503, "Распознавание речи ещё не подключено.")
+        not_too_often(user)
+        audio = file.file.read(8 * 1024 * 1024 + 1)
+        if not audio or len(audio) > 8 * 1024 * 1024:
+            raise HTTPException(413, "Запись слишком длинная.")
+        try:
+            return {"text": voice.transcribe(audio)}
+        except voice.VoiceUnavailable:
+            raise HTTPException(503, "Распознавание речи ещё не подключено.") from None
+        except Exception:
+            logging.getLogger("voice").exception("transcription failed")
+            raise HTTPException(502, "Не удалось разобрать запись. Попробуй ещё раз.") from None
 
     if settings.demo_mode:
         @app.post("/auth/demo")

@@ -130,3 +130,14 @@ class MessageInput(Input):
 class DecisionInput(Input):
     amount: int = Field(ge=0, le=100000, strict=True)
     comment: str = Field(default="", max_length=1000)
+
+
+class AssistantMessage(Input):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=6000)
+
+
+class AssistantRequest(Input):
+    messages: list[AssistantMessage] = Field(min_length=1, max_length=24)
+    # Where the person is in the app, in a few words: the open screen, the report in front of them.
+    context: dict[str, str] = Field(default_factory=dict, max_length=8)
