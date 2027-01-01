@@ -17,6 +17,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     HTTPException,
     Response,
     UploadFile,
@@ -30,7 +31,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from . import assistant, voice
+from . import assistant, release, voice
 from . import plan as plans
 from . import schemas as s
 from .auth import active_user, admin_user, identity, issue_session, session_user
@@ -225,6 +226,42 @@ def create_app(settings: Settings | None = None, engine=None) -> FastAPI:
         return {"google_client_id": settings.google_client_id, "demo_mode": settings.demo_mode,
                 "daily_max": settings.daily_max, "amount_step": settings.amount_step,
                 "assistant": assistant.configured(), "voice": voice.configured()}
+
+    # ---- the app's own update ----------------------------------------------------------
+
+    @app.get("/app/release")
+    def app_release():
+        """The newest version there is; a phone with an older one fetches the file."""
+        return release.current(settings.upload_dir)
+
+    @app.get("/app/release.apk")
+    def app_release_file():
+        path = release.apk_path(settings.upload_dir)
+        if not path.is_file():
+            raise HTTPException(404, "Обновления пока нет.")
+        return FileResponse(path, media_type="application/vnd.android.package-archive",
+                            filename="find-offer-fast.apk")
+
+    @app.put("/app/release")
+    def publish_release(file: UploadFile = File(...), version_code: int = Form(..., ge=1),
+                        signature: str = Form(..., max_length=200),
+                        db: Session = Depends(get_db)):
+        """Takes a new APK from whoever holds the release key, and tells every open app."""
+        content = file.file.read(upload_limit + 1)
+        if len(content) > upload_limit:
+            raise HTTPException(413, f"Файл больше {settings.max_upload_mb} МБ.")
+        digest = hashlib.sha256(content).hexdigest()
+        if not settings.release_public_key or not release.signed(
+                settings.release_public_key, version_code, digest, signature):
+            raise HTTPException(403, "Подпись выпуска не подходит.")
+        if not content.startswith(b"PK"):
+            raise HTTPException(422, "Это не APK.")
+        if version_code <= release.current(settings.upload_dir)["version_code"]:
+            raise HTTPException(409, "Эта версия не новее той, что уже выложена.")
+        info = release.store(settings.upload_dir, content, version_code)
+        hub.publish(db.scalars(select(User.id)).all(),
+                    {"type": "app_update", "version_code": version_code})
+        return info
 
     # ---- the assistant -----------------------------------------------------------------
 

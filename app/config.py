@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     amount_step: int = 50
     max_upload_mb: int = 20
     max_attachments: int = 10
+    # The public half of the key that signs app updates; empty: nobody can publish one.
+    release_public_key: str = "nglSBSTNX/ENGDLuR3k2qNIuGoGTrVl4v3EkOtir8xE="
 
     @field_validator("admin_email")
     @classmethod
